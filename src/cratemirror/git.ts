@@ -142,7 +142,7 @@ export class GitMirrors {
   #inflight = new Map<string, Promise<void>>();
   /** On-demand fetches of one commit, by `repo id`. */
   #pinning = new Map<string, Promise<void>>();
-  /** When GitHub last failed to give a commit, by `repo id`. */
+  /** Until when a commit is not asked for again after a failed fetch, by `repo id`. */
   #pinMissed = new Map<string, number>();
   #timer: NodeJS.Timeout | undefined;
   #syncing: Promise<void> | undefined;
@@ -324,8 +324,8 @@ export class GitMirrors {
       if (r.code !== 0 || !r.stdout.toString().trim()) missing.push(id);
     }
     const now = Date.now();
-    for (const [k, at] of this.#pinMissed) if (now - at >= PIN_MISS_MS) this.#pinMissed.delete(k);
-    const todo = missing.filter((id) => now - (this.#pinMissed.get(`${repo} ${id}`) ?? -Infinity) >= PIN_MISS_MS).slice(0, MAX_PIN_FETCHES);
+    for (const [k, until] of this.#pinMissed) if (now >= until) this.#pinMissed.delete(k);
+    const todo = missing.filter((id) => now >= (this.#pinMissed.get(`${repo} ${id}`) ?? -Infinity)).slice(0, MAX_PIN_FETCHES);
     if (!todo.length) return;
     // A branch fetch writes the same refs files: let one that runs now finish first.
     await this.#inflight.get(repo)?.catch(() => undefined);
@@ -340,7 +340,10 @@ export class GitMirrors {
             this.#pinMissed.delete(key);
             this.#log("git-fetch-commit", { repo, commit: id, ms: Date.now() - started });
           } catch (e) {
-            this.#pinMissed.set(key, Date.now());
+            // Only git's answer that the remote lacks the commit holds for PIN_MISS_MS; any other failure (network, 5xx, lock,
+            // timeout) is tried again after the wait a failed branch fetch has.
+            const absent = /not our ref|couldn't find remote ref/.test((e as Error).message);
+            this.#pinMissed.set(key, Date.now() + (absent ? PIN_MISS_MS : this.#fresh));
             this.#log("upstream-error", { host: "github.com", repo, error: `commit ${id}: ${(e as Error).message}` });
           }
         })().finally(() => this.#pinning.delete(key));
