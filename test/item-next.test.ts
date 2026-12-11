@@ -2327,3 +2327,12 @@ describe("next(): AutoCraft's change for a person's answer to the review's recom
     assert.ok(after.type === "start-task" && after.task.kind === "review" && after.task.scope === "pre-merge", JSON.stringify(after));
   });
 });
+
+test("work asked after an update starts that update when an answer queued it behind the work", () => {
+  // The answer to the question the update's conflict asked queues the update again after the work that waits on it.
+  const k = "github:mira:1";
+  const work = { item: { repo: REPO, number: 7 }, kind: "do" as const, scope: "push" as const, pushes: true, instruction: "rework it", trigger: { afterUpdate: k }, requestedBy: MIRA, headAtStart: null };
+  const update = { ...work, kind: "conflict" as const, scope: null, instruction: "the answer", trigger: { update: k }, requestedBy: { ...MIRA, at: NOW }, headAtStart: "aaa1111" };
+  const n = decide(pr({ row: approved({ requests: [work, update] }), afterUpdate: { [k]: { state: "running" } } }));
+  assert.ok(n.type === "start-task" && n.task.kind === "conflict" && n.task.trigger.update === k, JSON.stringify(n));
+});

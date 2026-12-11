@@ -70,7 +70,7 @@ function common(f: Facts): Next | null {
   // has landed; one that closed without landing, or a cycle of them, asks.
   const held = f.row.goal !== null || f.row.requests.length ? holdNext(f) : null;
   if (held) return held;
-  const request = f.row.requests.find((r) => afterUpdateOf(f, r)?.state !== "dropped");
+  const request = firstRequest(f, () => true);
   if (request) return requestNext(f, request);
   const first = updateFirstHold(f);
   if (first) return first;
@@ -97,6 +97,17 @@ function common(f: Facts): Next | null {
 
 /** Our push the mirror has not seen yet, or a head a run found past the mirror's (common): no new work starts. */
 const mirrorLags = (f: Facts): boolean => f.kind === "pr" && (aheadOfMirror(f) || (f.review.headLeft ?? null) !== null);
+
+/**
+ * The request next() takes among those `ok` passes: the first whose update can still reach the head, or the update that one waits
+ * for when that update is itself a queued request. An answer to the question an update's conflict asked queues the update again
+ * after the work that waits on it (apply.ts againTrigger), and that work must not hold its own update back.
+ */
+function firstRequest(f: Facts, ok: (r: TaskSpec) => boolean): TaskSpec | undefined {
+  const request = f.row.requests.find((r) => ok(r) && afterUpdateOf(f, r)?.state !== "dropped");
+  const key = request?.trigger.afterUpdate;
+  return (key !== undefined && f.row.requests.find((r) => ok(r) && r.trigger.update === key)) || request;
+}
 
 /**
  * 5. The request waited behind a pushing task, which usually pushed: it starts from the current head, not the one it was asked
@@ -126,7 +137,7 @@ function besideQuestion(f: Facts, q: Question): Next | "live" {
   // Only a pushing request starts beside the question (a read-only one leaves it to be withdrawn, keptBeside), and only when
   // no claimed or queued read-only task, or merge call, of the item is live: without a question liveDecision runs first.
   if (!pushing && !mirrorLags(f) && !liveDecision(f)) {
-    const request = f.row.requests.find((r) => r.pushes && askedByPerson(r) && afterUpdateOf(f, r)?.state !== "dropped");
+    const request = firstRequest(f, (r) => r.pushes && askedByPerson(r));
     const n = request ? holdNext(f) ?? requestNext(f, request) : null;
     if (n?.type === "start-task") return { ...n, why: `${n.why}, beside question ${q.id}` };
   }
