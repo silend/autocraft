@@ -209,6 +209,19 @@ test("a test the default branch removed, or a test renamed with its body, is not
   const rename = (check: string) => [{ path: "src/lib.rs", status: "modified" as const, patch: `@@ -1,4 +1,4 @@\n #[test]\n-fn old_name() {\n-    assert_eq!(parse("a"), Ok(1));\n+fn new_name() {\n+    assert_eq!(parse("a"), ${check});\n }` }];
   assert.deepEqual(await deleted({ [BASE]: named("old_name", "Ok(1)"), [PUSHED]: named("new_name", "Ok(1)") }, rename("Ok(1)")), []);
   assert.ok((await deleted({ [BASE]: named("old_name", "Ok(1)"), [PUSHED]: named("new_name", "parse(\"a\")") }, rename("parse(\"a\")"))).some((d) => d.includes("old_name")));
+
+  // A test file moved keeps its tests only where they still run: another test path passes; a new file outside the test paths
+  // (no `mod` line compiles it), or a same-named test with another body in a file that was already there, does not.
+  const src = "#[test]\nfn roundtrip() {\n    assert_eq!(parse(\"a\"), Ok(1));\n}\n";
+  const gone = { path: "tests/roundtrip.rs", status: "deleted" as const, patch: "@@ -1,4 +0,0 @@\n-#[test]\n-fn roundtrip() {\n-    assert_eq!(parse(\"a\"), Ok(1));\n-}" };
+  const added = (path: string) => ({ path, status: "added" as const, patch: "@@ -0,0 +1,4 @@\n+#[test]\n+fn roundtrip() {\n+    assert_eq!(parse(\"a\"), Ok(1));\n+}" });
+  const moved = (to: string) => deleted({ [BASE]: { "Cargo.toml": MANIFEST, "tests/roundtrip.rs": src }, [PUSHED]: { "Cargo.toml": MANIFEST, [to]: src } }, [gone, added(to)]);
+  assert.deepEqual(await moved("tests/parse/roundtrip.rs"), []);
+  assert.ok((await moved("src/roundtrip.rs")).some((d) => d.includes("tests/roundtrip.rs")));
+  const own = "#[test]\nfn roundtrip() {\n    assert_eq!(1, 1);\n}\n";
+  const edit = { path: "src/lib.rs", status: "modified" as const, patch: "@@ -1,4 +1,5 @@\n #[test]\n fn roundtrip() {\n     assert_eq!(1, 1);\n+    assert_eq!(2, 2);\n }" };
+  const withOwn = { "Cargo.toml": MANIFEST, "src/lib.rs": own };
+  assert.ok((await deleted({ [BASE]: { ...withOwn, "tests/roundtrip.rs": src }, [PUSHED]: { ...withOwn, "src/lib.rs": `${own}// edited\n` } }, [gone, edit])).some((d) => d.includes("tests/roundtrip.rs")));
 });
 
 test("a cancelled task, a held item or a goal nobody set gets no push", async () => {

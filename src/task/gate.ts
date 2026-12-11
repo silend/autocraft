@@ -566,11 +566,14 @@ function judgeTests(input: GateInput, ctx: ChangeContext) {
       if (!everyParent((p) => p.files.has(path))) return false;
       const was = base?.files.get(path);
       if (was === undefined || !commit) return true;
-      if ([...commit.files].some(([q, src]) => q !== path && !base!.files.has(q) && normalized(src) === normalized(was))) return false;
+      // Only a file that still runs its tests takes them over: another test path, or a file the base already had (a new file
+      // outside the test paths is not compiled without a `mod` line, so a move there loses the tests).
+      const homes = [...commit.files].filter(([q]) => q !== path && (TEST_PATH.test(q) || base!.files.has(q)));
+      if (homes.some(([q, src]) => !base!.files.has(q) && TEST_PATH.test(q) && normalized(src) === normalized(was))) return false;
       const held = RUST_FILE.test(path) ? rustTests(was, { testFile: true }) : null;
       if (!held?.tests.length) return true;
-      const bodies = new Set([...commit.bodies.values()].flat());
-      return !held.tests.every((t) => n(commit.tests, t) > 0 || (held.bodies.get(t) ?? []).some((b) => bodies.has(b)));
+      const bodies = new Set(homes.filter(([q]) => RUST_FILE.test(q)).flatMap(([q, src]) => [...rustTests(src, { testFile: TEST_PATH.test(q) }).bodies.values()].flat()));
+      return !held.tests.every((t) => (held.bodies.get(t) ?? []).some((b) => bodies.has(b)));
     },
   };
 }
