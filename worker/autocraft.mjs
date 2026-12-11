@@ -34,7 +34,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import { accessSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync, chmodSync, closeSync } from "node:fs";
 import { homedir, hostname, userInfo } from "node:os";
-import { basename, delimiter, dirname, join, resolve } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -42,7 +42,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
-export const HELPER_VERSION = "1.16.0";
+export const HELPER_VERSION = "1.16.5";
 
 // ---------------------------------------------------------------------------
 // Wire format: a copy of src/remote/protocol.ts (the helper is served alone, so it keeps its own).
@@ -121,10 +121,10 @@ export const ENCODINGS = /** @type {const} */ (["gzip+base64"]);
  * @property {Machine} [machine]
  * @property {boolean} [interactiveLane]  whether `work` runs an interactive lane
  */
-/** @typedef {{ ok: true, reserve: Reserve, encodings?: Encoding[] }} StatusReply */
+/** @typedef {{ ok: true, reserve: Reserve, encodings?: Encoding[], currentHelper?: string }} StatusReply */
 /** @typedef {{ hostname: string, platform: string, arch: string }} Machine */
 /** @typedef {{ credentialHash: string, label: string, machine: Machine, helperVersion: string, scopes?: { agent?: boolean, answer?: boolean } }} LoginStart */
-/** @typedef {{ userCode: string, verifyUrl: string, interval: number, expiresIn: number }} LoginStartReply */
+/** @typedef {{ userCode: string, verifyUrl: string, interval: number, expiresIn: number, discordConnect?: string }} LoginStartReply */
 /** @typedef {"pending" | "approved" | "denied" | "expired"} LoginState */
 /** @typedef {{ state: LoginState }} LoginPollReply */
 /** The machine this runner runs on, for the login and status reports. @returns {Machine} */
@@ -156,7 +156,7 @@ const capacity = { slots: 1, busy: 0, interactive: false };
  * @property {boolean} [transcriptAfter]  the server stores the full session: send it to ROUTES.transcript once the submit is accepted
  * @property {boolean} [liveEvents]  the server shows the session while it runs: send its events to ROUTES.live in batches (liveSender)
  * @property {{ parentCallId: number }} [resume]
- * @property {true} [steer]  the lease can be steered: the prompt goes in as the first stream-json user message, each steer message as a further one, stdin closes at the result
+ * @property {true} [steer]  the lease can be steered: the prompt goes in as the first stream-json user message, each steer message as a further one, stdin closes at the end of the main session's turn or at the result
  * @property {{ claude?: { args: string[], agents?: string } }} hints
  */
 /**
@@ -254,10 +254,14 @@ const HEARTBEAT_MS = scaled(HEARTBEAT_S * 1000), PREPARE_MAX_MS = scaled(PREPARE
  * @property {SteerInput} [steer]  the harness takes further user messages while it runs (TaskBundle.steer); without it the runner's claims never steer
  */
 /**
- * How a harness takes input while it runs: the stdin line of a user message, whether an output line ends the run (stdin closes there),
- * and whether an output line is the one that shows the harness started (a start that fails its MCP servers is killed after it, so steer
- * messages wait for it).
- * @typedef {{ message: (text: string) => string, ends: (line: string) => boolean, started: (line: string) => boolean }} SteerInput
+ * How a harness takes input while it runs: the stdin line of a user message, whether an output line ends the run (stdin closes there,
+ * and a harness that got no steer message is stopped STEER_EXIT_GRACE_MS later if it has not exited), whether an output line is the one that shows the harness
+ * started (a start that fails its MCP servers is killed after it, so steer messages wait for it), and whether an output line ends the
+ * main session's turn (stdin closes there once no tool call is open, for a harness that writes its result only after stdin ends).
+ * A harness may also stream its events without a stop reason: `turnQuiet` is the main session's text with no tool call in it, which
+ * may be the end of its turn (stdin closes once STEER_TURN_QUIET_MS pass with no tool call open and no `turnBusy` line, a line that
+ * shows the session still at work).
+ * @typedef {{ message: (text: string) => string, ends: (line: string) => boolean, started: (line: string) => boolean, turnEnded: (line: string) => boolean, turnQuiet: (line: string) => boolean, turnBusy: (line: string) => boolean }} SteerInput
  */
 
 /** @typedef {{ opened: { id: string, limitMs: number }[], closed: string[], text: string | null }} Activity  `limitMs`: the tool call's own limit (toolLimitMs) */
@@ -634,6 +638,18 @@ export const TOOL_DEFAULT_MS = 10 * 60_000;
  * within 5 minutes (src/build/workspace-relay.ts QUEUED_LIMIT_MS), and a call can wait that long for the workspace's turn.
  */
 export const TOOL_GRACE_MS = 5 * 60_000;
+/**
+ * How long a steering run that was written no steer message may go on after its result line (stdin closed by then) before it
+ * is stopped: a harness that has answered but does not exit is stopped without a limit, so its parsed result is submitted.
+ */
+export const STEER_EXIT_GRACE_MS = scaled(5000);
+/**
+ * How long a steering run's main session may stay silent after a text with no tool call (SteerInput.turnQuiet), no tool call open,
+ * before its turn counts as ended and stdin closes: claude streams its events with no stop reason and writes its result only
+ * once stdin ends. Long enough for the tool call that may follow a text in the same message to come first (a stdin closed in the
+ * middle of a turn costs only the steer messages after it), short beside the progress limit.
+ */
+export const STEER_TURN_QUIET_MS = scaled(30_000);
 
 /**
  * How long a run has shown no progress at `now`: since its last output line, or since the latest point an open tool call
@@ -921,6 +937,9 @@ export function withStreamInput(args) {
   return out;
 }
 
+/** The stop reasons of an assistant message that ends claude's turn: no tool call follows it in that turn. @type {Set<unknown>} */
+const CLAUDE_FINAL_STOP_REASONS = new Set(["end_turn", "stop_sequence", "max_tokens", "refusal"]);
+
 /** A user message as claude's stream-json input reads it. @type {SteerInput} */
 export const claudeSteer = {
   message: (text) => `${JSON.stringify({ type: "user", message: { role: "user", content: text }, parent_tool_use_id: null })}\n`,
@@ -928,6 +947,27 @@ export const claudeSteer = {
   started: (line) => {
     if (!line.startsWith("{")) return false;
     try { const e = JSON.parse(line); return e?.type === "system" && e.subtype === "init"; } catch { return false; }
+  },
+  // The main session's assistant message that ends its turn: one with a final stop reason (CLAUDE_FINAL_STOP_REASONS). tool_use and
+  // pause_turn do not end it, and a subagent's message (a string parent_tool_use_id) does not end the run.
+  turnEnded: (line) => {
+    if (!line.startsWith("{") || !line.includes('"stop_reason"')) return false;
+    try { const e = JSON.parse(line); return e?.type === "assistant" && typeof e.parent_tool_use_id !== "string" && CLAUDE_FINAL_STOP_REASONS.has(e.message?.stop_reason); } catch { return false; }
+  },
+  // The main session's text with no tool call and no stop reason, as claude streams it with stdin open: maybe the end of its turn.
+  turnQuiet: (line) => {
+    if (!line.startsWith("{") || !line.includes('"assistant"')) return false;
+    try {
+      const e = JSON.parse(line);
+      if (e?.type !== "assistant" || typeof e.parent_tool_use_id === "string" || (e.message?.stop_reason ?? null) !== null) return false;
+      const content = Array.isArray(e.message?.content) ? e.message.content : [];
+      return content.some((/** @type {any} */ c) => c?.type === "text" && typeof c.text === "string" && c.text.trim() !== "") && !content.some((/** @type {any} */ c) => c?.type === "tool_use");
+    } catch { return false; }
+  },
+  // Any assistant or user event, of the main session or a subagent: the session is still at work.
+  turnBusy: (line) => {
+    if (!line.startsWith("{")) return false;
+    try { const t = JSON.parse(line)?.type; return t === "assistant" || t === "user"; } catch { return false; }
   },
 };
 
@@ -2869,9 +2909,11 @@ const helperStatusFile = () => join(cacheDir(), "status.json");
  * @property {UsageReading} [usage]
  * @property {Reserve} [reserve]  the effective reserve
  * @property {Reserve} [serverReserve]
+ * @property {string} [currentHelper]  the runner version the server serves, from its last status or claim reply; absent from an older server
  * @property {{ version: string, at: number, reason: string }} [refused]  the server refused this helper version
  * @property {{ at: number, from: string, to: string }} [update]  the last update `work` or `update` made
  * @property {{ version: string, at: number, reason: string }} [updateAvailable]  a newer runner exists that `work` did not apply (git checkout, opt-out) or is about to
+ * @property {{ path: string, at: number }} [updateSource]  the server path the last update or update check downloaded the runner from (downloadHelper)
  * @property {{ until: number, reason: string }} [cooloff]  the server gives this token no calls until then (repeated lost leases)
  * @property {Hold} [hold]  a `work` process holds its claims: a run's stop, or calls failed in a row
  * @property {{ pid: number, since: number, runner: number }} [awake]  macOS: `work` process `runner` keeps the Mac awake while calls run, through caffeinate `pid` (stayAwake); the hold counts only while both are alive
@@ -3030,9 +3072,18 @@ async function sendStatus(cfg, harness, st, usage) {
       sent = { ...body, readiness: "harness-missing" };
       r = await apiRetrying(cfg.server, ROUTES.status, token, sent);
     }
-    updateHelperStatus((s) => ({ ...s, sentAt: Date.now(), sentKey: key, sent, ...(r?.reserve && { serverReserve: r.reserve }) }));
+    updateHelperStatus((s) => withCurrentHelper({ ...s, sentAt: Date.now(), sentKey: key, sent, ...(r?.reserve && { serverReserve: r.reserve }) }, r?.currentHelper));
     clearError("server");
   } catch (e) { noteError(msg(e), "server"); /* the next check sends it again */ }
+}
+
+/**
+ * The status file with the server's runner version from a reply; a reply without it (an older server) drops the stored one.
+ * @param {StatusFile} s @param {string | undefined} served
+ */
+function withCurrentHelper(s, served) {
+  const { currentHelper: _c, ...rest } = s;
+  return typeof served === "string" && served ? { ...rest, currentHelper: served } : rest;
 }
 
 /** During a long run: the last status again once it is STATUS_EVERY_MS old, so the server knows the helper is alive. */
@@ -3041,8 +3092,9 @@ async function keepStatusFresh() {
   if (!cfg.server || !token || !s.sent || (s.sentAt !== undefined && Date.now() - s.sentAt < STATUS_EVERY_MS)) return;
   try {
     const { lastError: _e, ...sent } = s.sent;
-    await apiRetrying(cfg.server, ROUTES.status, token, { ...sent, slots: capacity.slots, busy: capacity.busy, interactiveLane: capacity.interactive, ...errorField(), helperVersion: HELPER_VERSION, machine: machine() });
-    updateHelperStatus((x) => ({ ...x, sentAt: Date.now() }));
+    /** @type {StatusReply} */
+    const r = await apiRetrying(cfg.server, ROUTES.status, token, { ...sent, slots: capacity.slots, busy: capacity.busy, interactiveLane: capacity.interactive, ...errorField(), helperVersion: HELPER_VERSION, machine: machine() });
+    updateHelperStatus((x) => withCurrentHelper({ ...x, sentAt: Date.now() }, r?.currentHelper));
     clearError("server");
   } catch (e) { noteError(msg(e), "server"); /* next heartbeat */ }
 }
@@ -3365,13 +3417,17 @@ export function claimLaneFlags(fastLane, ownLane, withOwnLane, interactiveLane) 
  * A lease that comes back with a higher reserve than the one checked, which the usage no longer allows, is released.
  * `fastLane`: the claim comes from the fast-lane slot (Claim.fastLane); `ownLane`: from the own lane (Claim.ownLane). `requestId`:
  * a caller whose last claim failed in transit passes that claim's id again, so the server answers with the lease it may have taken.
- * @param {Config} cfg @param {number} [slot] @param {boolean} [fastLane] @param {string} [requestId] @param {AbortSignal} [signal] @param {boolean} [ownLane] @param {boolean} [withOwnLane] @param {boolean} [interactiveLane] @returns {Promise<ClaimReply | { held: Ready }>}
+ * `stageUpdate`: the work loop's way to stage a newer served runner; when it does, no claim is made and the result is a hold.
+ * @param {Config} cfg @param {number} [slot] @param {boolean} [fastLane] @param {string} [requestId] @param {AbortSignal} [signal] @param {boolean} [ownLane] @param {boolean} [withOwnLane] @param {boolean} [interactiveLane] @param {(served: string) => Promise<boolean>} [stageUpdate] @returns {Promise<ClaimReply | { held: Ready }>}
  */
-async function claimOnce(cfg, slot, fastLane = false, requestId = newClaimId(), signal = undefined, ownLane = false, withOwnLane = false, interactiveLane = false) {
+async function claimOnce(cfg, slot, fastLane = false, requestId = newClaimId(), signal = undefined, ownLane = false, withOwnLane = false, interactiveLane = false, stageUpdate = undefined) {
   const { server, agentToken } = needLogin(cfg);
   const ready = await checkReady(cfg);
   const cooled = ready.readiness === "cooled-off" && ready.quotaReady === true;
   if ((ready.readiness !== "ready" && !cooled) || !ready.adapter || !ready.detected) return { held: ready };
+  // The check above may have saved a newer served version (the status that ended a hold): stage it before a call on the old one.
+  const hint = stageUpdate && heldUpdateHint(readHelperStatus().currentHelper, HELPER_VERSION);
+  if (hint && await stageUpdate(hint)) return { held: { ...ready, reason: `updating to ${hint} before the next call` } };
   const adapter = ready.adapter, d = ready.detected, tiers = ready.models;
   const mac = process.platform === "darwin";
   const n = mac ? slot ?? pickSlot(slotBase()) : undefined;
@@ -3390,7 +3446,8 @@ async function claimOnce(cfg, slot, fastLane = false, requestId = newClaimId(), 
     throw e;
   }
   const raised = reply.reserve && JSON.stringify(effectiveReserve(reply.reserve, cfg.reserve)) !== JSON.stringify(ready.reserve);
-  if (reply.reserve) updateHelperStatus((s) => ({ ...s, serverReserve: reply.reserve }));
+  // The served version too: a cool-off or a raised reserve returns as a hold, whose check reads it from the status file.
+  updateHelperStatus((s) => withCurrentHelper(reply.reserve ? { ...s, serverReserve: reply.reserve } : s, reply.currentHelper));
   if (reply.lease) {
     /** @type {LeaseRecord} */
     const rec = { secret: reply.lease.secret, title: reply.lease.title, requiredHelper: reply.lease.requiredHelper, server, claimedAt: Date.now(), ...(root && { slot: n, root }) };
@@ -3880,7 +3937,13 @@ function liveSender(lease) {
  * `mcpDown`) sets `unexpected` and stops the run.
  * A steerable bundle (`steer`, with an adapter that takes input while it runs) gets its prompt as the first user message and keeps
  * stdin open: each steer message of the heartbeats is written as a further user message, recorded in the transcript as a user line
- * with its sender, and acknowledged; stdin closes at the first result line, and messages after it are never acknowledged. With MCP servers the messages wait for the init line, so a start killed for a missing server takes none with it; a message the harness's stdin did not take is neither recorded nor acknowledged.
+ * with its sender, and acknowledged; stdin closes at the end of the main session's turn (no tool call open), after a quiet end of it
+ * (its text with no tool call, then STEER_TURN_QUIET_MS with no tool call open and no further assistant or user line, of the main
+ * session or a subagent: system notices and other lines do not count as work) or at the
+ * first result line, whichever comes first, and messages after it are never acknowledged. A harness still running STEER_EXIT_GRACE_MS after its
+ * result line is stopped without a limit, so its result goes on as an answer. Not so once a steer message was written: the harness
+ * may answer it in a further turn after that result, so the progress limit stays on; it counts as one while a later turn runs, and
+ * after a result with no later turn it stops the harness without a limit. With MCP servers the messages wait for the init line, so a start killed for a missing server takes none with it; a message the harness's stdin did not take is neither recorded nor acknowledged.
  * @param {{ cmd: string, args: string[], env: Record<string, string>, cwd?: string }} c @param {TaskBundle} b @param {Pick<ReturnType<typeof heartbeats>, "gone" | "running" | "progress" | "onSteer" | "ack"> | null} beat @param {AbortSignal | undefined} signal @param {Adapter} adapter @param {string} root @param {ReturnType<typeof liveSender> | null} [live] @param {number} [capMs]
  */
 export function harness(c, b, beat, signal, adapter, root, live = null, capMs = capOf(b) * 1000) {
@@ -3929,11 +3992,33 @@ export function harness(c, b, beat, signal, adapter, root, live = null, capMs = 
     // A steer message is written once the harness started (its init line), when a start that fails its MCP servers is killed and
     // run again: a message written to that start would be acknowledged and then lost.
     let attach = () => {};
+    // The main session's quiet text (SteerInput.turnQuiet) with stdin open: stdin closes if STEER_TURN_QUIET_MS pass with no tool
+    // call open and no line that shows the session at work (turnBusy), for a harness that neither gives a stop reason nor writes
+    // its result before stdin ends.
+    /** @type {NodeJS.Timeout | undefined} */
+    let quiet;
+    const unquiet = () => { clearTimeout(quiet); quiet = undefined; };
     const closeInput = () => {
+      unquiet();
       detach();
       if (!inputOpen) return;
       inputOpen = false;
       p.stdin.end();
+    };
+    // A steering run's result line: the answer is in, so a harness that does not exit by itself is stopped without timedOut or
+    // limit, and the result is submitted: after a short grace, or, once a steer message was written (a further turn may answer
+    // it), by the progress limit or the cap.
+    let resultSeen = false, steered = false, laterTurn = false;
+    /** @type {NodeJS.Timeout | undefined} */
+    let exitGrace;
+    const resultIn = () => {
+      closeInput();
+      laterTurn = false;
+      if (resultSeen) return;
+      resultSeen = true;
+      if (steered) return;
+      exitGrace = setTimeout(() => { if (!settled) kill(); }, STEER_EXIT_GRACE_MS);
+      exitGrace.unref();
     };
     /** @param {string} l @param {string} at */
     const keep = (l, at) => {
@@ -3954,12 +4039,21 @@ export function harness(c, b, beat, signal, adapter, root, live = null, capMs = 
       if (lines.length) lastActive = Date.now();
       for (const l of lines) {
         keep(l, at);
-        if (steering && inputOpen && adapter.steer?.ends(l)) closeInput();
         const act = adapter.activity?.(l);
         if (act) {
           for (const o of act.opened) open.set(o.id, Date.now() + o.limitMs + TOOL_GRACE_MS);
           for (const id of act.closed) open.delete(id);
           if (act.text) lastText = act.text.slice(-LAST_TEXT_CAP);
+        }
+        if (resultSeen && (act?.opened.length || act?.closed.length || act?.text || adapter.steer?.started(l))) laterTurn = true;
+        if (quiet && adapter.steer?.turnBusy(l)) unquiet();
+        // After the activity of the same line, so a tool call it opens keeps stdin open.
+        if (steering && adapter.steer?.ends(l)) resultIn();
+        else if (steering && inputOpen && open.size === 0 && adapter.steer?.turnEnded(l)) closeInput();
+        else if (steering && inputOpen && open.size === 0 && adapter.steer?.turnQuiet(l)) {
+          unquiet();
+          quiet = setTimeout(() => { quiet = undefined; if (!settled && open.size === 0) closeInput(); }, STEER_TURN_QUIET_MS);
+          quiet.unref();
         }
         const x = adapter.progress(root ? l.split(root).join("") : l);
         if (x) beat?.progress(x);
@@ -3981,6 +4075,9 @@ export function harness(c, b, beat, signal, adapter, root, live = null, capMs = 
       /** @param {SteerMessage} m */
       const give = (m) => {
         if (broken || !inputOpen || settled || p.pid === undefined || p.exitCode !== null || p.stdin.destroyed || !p.stdin.writable) return false;
+        steered = true;
+        // A written message starts new work: the quiet timer of the turn before it must not close stdin on it.
+        unquiet();
         // Recorded and acknowledged only once the write went through, so the sender is never told of a message the agent did not get.
         p.stdin.write(input.message(m.text), (err) => {
           if (err) { broken = true; return; }
@@ -3998,10 +4095,12 @@ export function harness(c, b, beat, signal, adapter, root, live = null, capMs = 
       inputOpen = false;
       p.stdin.end(b.stdin);
     }
-    const timer = setTimeout(() => { timedOut = true; limit = "cap"; kill(); }, Math.max(1, capMs));
+    const timer = setTimeout(() => { if (!resultSeen) { timedOut = true; limit = "cap"; } kill(); }, Math.max(1, capMs));
     const idleMs = b.idleSeconds && adapter.activity ? b.idleSeconds * 1000 : 0;
     const idleTimer = idleMs ? setInterval(() => {
-      if (!limit && idleFor(Date.now(), lastActive, open.values()) >= idleMs) { timedOut = true; limit = "idle"; kill(); }
+      if (limit || (resultSeen && !steered) || idleFor(Date.now(), lastActive, open.values()) < idleMs) return;
+      if (!resultSeen || laterTurn) { timedOut = true; limit = "idle"; }
+      kill();
     }, Math.min(30_000, Math.max(1000, Math.floor(idleMs / 4)))) : undefined;
     const onAbort = () => { stopped = true; kill(); };
     const onGone = () => { gone = true; kill(); };
@@ -4011,7 +4110,7 @@ export function harness(c, b, beat, signal, adapter, root, live = null, capMs = 
     const done = (code) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer); clearInterval(idleTimer); signal?.removeEventListener("abort", onAbort); beat?.gone.removeEventListener("abort", onGone);
+      clearTimeout(timer); clearTimeout(exitGrace); clearInterval(idleTimer); signal?.removeEventListener("abort", onAbort); beat?.gone.removeEventListener("abort", onGone);
       closeInput();
       if (group) rmSync(groupFile, { force: true });
       if (partial) keep(partial, new Date().toISOString());
@@ -4116,6 +4215,8 @@ async function cmdLogin(argv) {
   saveCredentials({ ...loadCredentials(), pending: p });
   console.log(`To add this Task Runner, open ${r.verifyUrl}`);
   console.log(`and check that it shows the code ${r.userCode} (valid for ${Math.round(r.expiresIn / 60)} minutes).`);
+  // A Discord member an operator allows connects a restricted Task Runner by typing the code to the bot instead.
+  if (typeof r.discordConnect === "string" && /^\/autocraft runner connect [A-Z]{4}-[A-Z]{4}$/.test(r.discordConnect)) console.log(`Or, if you are allowed to connect from Discord, send there: ${r.discordConnect}`);
   if (flags.has("--no-wait")) { console.log("then run: autocraft login --wait"); return 0; }
   return awaitApproval(p, p.expiresAt ?? Date.now() + WAIT_MS);
 }
@@ -4665,7 +4766,7 @@ async function cmdWork(argv) {
       if (many && process.platform === "darwin" && !claimSlot) claimSlot = holdClaimSlot(slotBase(), offered);
       const slot = many ? claimSlot?.n : lifeSlot;
       let r;
-      try { r = await claimOnce(loadConfig(), slot, fastLane, claimId, ac.signal, ownLane, ownLaneOn, interactiveLane); claimId = newClaimId(); blockedRun = 0; } catch (e) {
+      try { r = await claimOnce(loadConfig(), slot, fastLane, claimId, ac.signal, ownLane, ownLaneOn, interactiveLane, async (served) => { await checkUpdate(served); return updating !== null; }); claimId = newClaimId(); blockedRun = 0; } catch (e) {
         if (ac.signal.aborted) return "stop";
         // A claim lost in transit may have leased a call: the next try sends the same id and gets that lease back.
         if (!transient(e)) claimId = newClaimId();
@@ -4684,9 +4785,13 @@ async function cmdWork(argv) {
         console.log(`claim failed: ${msg(e)}; retrying in ${Math.round(scaled(60_000) / 1000)} s`); await pause(scaled(60_000)); return null;
       }
       if ("held" in r) {
-        // An external wait on this machine: the usage is read again every minute, and the status kept fresh.
+        // An external wait on this machine: the usage is read again every minute, and the status kept fresh. A newer runner
+        // the server serves (its last status or claim reply) is staged now: the process updates and restarts while idle, so
+        // it takes no call on the old version when the hold ends.
         const line = heldLine(r.held);
         if (line !== heldSaid) { console.log(`not claiming: ${line}`); heldSaid = line; idleSaid = ""; }
+        const hint = heldUpdateHint(readHelperStatus().currentHelper, HELPER_VERSION);
+        if (hint) await checkUpdate(hint);
         await pause(holdRetryDelay());
         return null;
       }
@@ -4798,6 +4903,7 @@ async function cmdStatus() {
   console.log(`reserve kept free: 5-hour ${st.reserve.fiveHour}%, weekly ${st.reserve.weekly}% (server ${server ? `${server.fiveHour}%/${server.weekly}%` : "not heard yet, default 20%/20%"}${cfg.reserve ? `, local ${cfg.reserve.fiveHour}%/${cfg.reserve.weekly}%` : ""})`);
   if (s.update) console.log(`updated from ${s.update.from} to ${s.update.to} at ${clock(s.update.at)}`);
   if (s.updateAvailable) console.log(`update to ${s.updateAvailable.version} pending: ${s.updateAvailable.reason}`);
+  console.log(s.updateSource ? `${updateSourceLine(s.updateSource.path)} (checked ${clock(s.updateSource.at)})` : "update source: not checked yet (`autocraft doctor` checks it)");
   if (c.pause) console.log(`paused ${c.pause.until === null ? "until `autocraft runner resume`" : `until ${clock(c.pause.until)}`}`);
   if (c.park) console.log(`held after a refusal ${c.park.until === null ? "until a usage reading shows headroom" : `until ${clock(c.park.until)}`}: ${c.park.reason}`);
   if (s.awake && alive(s.awake.pid) && alive(s.awake.runner)) console.log(`keeping the Mac awake (idle and system sleep) since ${clock(s.awake.since)} while calls run; the display may sleep`);
@@ -4932,11 +5038,26 @@ async function cmdDoctor() {
   const token = credentialOf(cfg);
   check(!!cfg.server && !!token, cfg.server ? `server ${cfg.server}${token ? ", credential stored" : ", no credential: run `autocraft login <server-url>`"}` : "not logged in: run `autocraft login <server-url>`");
   if (cfg.server) {
+    /** @type {string | null} */
+    let updated = null;
     try {
       let res = await fetch(`${cfg.server}${ROUTES.helperMcp}`, { method: "HEAD", signal: AbortSignal.timeout(15_000) });
-      if (!res.ok || isHtml(res)) res = await fetch(`${cfg.server}${ROUTES.helper}`, { method: "HEAD", signal: AbortSignal.timeout(15_000) });
+      let path = res.ok && !isHtml(res) ? ROUTES.helperMcp : undefined;
+      // The paths downloadHelper tries, in its order.
+      for (const p of [ROUTES.helper, ROUTES.legacyHelper]) {
+        if (path) break;
+        res = await fetch(`${cfg.server}${p}`, { method: "HEAD", signal: AbortSignal.timeout(15_000) });
+        if (res.ok && !isHtml(res)) path = p;
+      }
       check(res.ok && !isHtml(res), res.ok && !isHtml(res) ? "server reachable" : isHtml(res) ? ACCESS_PROXY_MESSAGE : `server answered HTTP ${res.status}`);
+      // Which update path applies: the one past the access gate, the dashboard's own, or none (a manual update from the release).
+      console.log(`${path === ROUTES.helperMcp ? "ok  " : "warn"} ${updateSourceLine(path)}`);
+      updated = path ?? "";
     } catch (e) { check(false, `server unreachable: ${msg(e)}`); }
+    // Not part of the server check: a status file that cannot be written is no unreachable server.
+    if (updated !== null) {
+      try { updateHelperStatus((s) => ({ ...s, updateSource: { path: updated, at: Date.now() } })); } catch (e) { console.log(`warn the update source was not recorded: ${msg(e)}`); }
+    }
   }
   const tiers = Object.entries({ ...adapter.defaultTiers, ...cfg.tiers });
   check(tiers.length > 0, tiers.length ? `tiers: ${tiers.map(([t, m]) => `${t}=${m}`).join(", ")}` : `no tiers set: add "tiers" with ${adapter.id} model ids to the config`);
@@ -5407,6 +5528,21 @@ function lingerOff() {
   return r.status === 0 && r.stdout.trim() === "no";
 }
 
+/**
+ * The node the service runs: the first `node` in an absolute PATH entry that is this same binary, else `execPath`. Node
+ * reports its real path (Homebrew's Cellar/node/<version>/bin/node), which an upgrade deletes; the PATH link follows
+ * upgrades. A relative entry is skipped: it names a different file from the service's directory, and systemd refuses it.
+ * @param {string} execPath @param {string | undefined} path
+ */
+export function serviceNode(execPath, path) {
+  const real = realpathSync(execPath);
+  for (const d of (path ?? "").split(delimiter).filter(isAbsolute)) {
+    const c = join(d, "node");
+    try { if (realpathSync(c) === real) return c; } catch { /* next */ }
+  }
+  return execPath;
+}
+
 /** `service install | uninstall | status`. @param {string[]} argv */
 async function cmdService(argv) {
   const [action, ...given] = argv;
@@ -5419,7 +5555,7 @@ async function cmdService(argv) {
   if (action === "install") {
     const rest = dropParallel(given);
     needLogin(loadConfig());
-    const run = [process.execPath, realpathSync(self), "work", ...rest];
+    const run = [serviceNode(process.execPath, process.env.PATH), realpathSync(self), "work", ...rest];
     const env = Object.fromEntries(SERVICE_ENV.flatMap((k) => (process.env[k] ? [[k, String(process.env[k])]] : [])));
     mkdirSync(dirname(file), { recursive: true });
     if (mac) {
@@ -5750,6 +5886,10 @@ const repoWhy = (has) => (has.has("my_items")
   ? "only operators, and maintainers with write access to the repository, change its settings or cancel its work, with a credential that sends commands (allow commands for this Task Runner on the Connect page)"
   : "the server did not offer it");
 /** @param {Set<string>} has */
+const steerStatusWhy = (has) => (has.has("my_items")
+  ? "only operators, and maintainers with write access to every repository the call names (a call that names no repository: operators only), read a model call's steer messages, with a credential that sends commands (allow commands for this Task Runner on the Connect page)"
+  : "the server did not offer it");
+/** @param {Set<string>} has */
 const pickWhy = (has) => (has.has("list_model_calls") ? "only maintainers and operators pick model calls" : LOCAL_WHY);
 
 // The permission each command's help names. Every server command also needs a credential with Agent access.
@@ -5759,13 +5899,17 @@ const N_REPO = "an operator, or a maintainer with write access to the repo, with
 const N_STEER = "an operator, or a maintainer with write access to every repo the call names (a call that names no repo: operators only), with a credential that has Agent access and may send commands";
 const N_MAINT = "a maintainer or operator, with a credential that has Agent access";
 const N_LOCAL = "a server in the user-local inference mode";
+const N_OPERATOR = "an operator, with a credential that has Agent access";
+const N_OPERATOR_COMMAND = "an operator, with a credential that has Agent access and may send commands";
+const OPERATOR_WHY = () => "only operators see and set agents' per-login limits (setting them also needs a credential that sends commands)";
 /**
  * A server command. `args`: the tool arguments its positional words fill, in order; `flags`: CLI flag → tool argument;
  * `files`: CLI flag → tool argument filled with the text of the local file the flag names;
  * `why`: one line on why the credential is not offered the tool; `needs`: who may use it, when not everyone; `example`: a copyable line;
- * `lists`: the command that lists the valid values, which a usage error prints.
+ * `lists`: the command that lists the valid values, which a usage error prints; `jsonFormat`: --json asks the tool for
+ * `format: "json"` and prints its text as it is, without the MCP result around it.
  * Options not named here pass through as `--<argument>`. Help is built from these entries (see COMMAND_DOCS).
- * @typedef {{ path: string[], tool: string, usage: string, summary: string, needs?: string, example?: string, lists?: string, args?: string[], rest?: string, images?: boolean, flags?: Record<string, string>, files?: Record<string, string>, why?: (has: Set<string>) => string }} CliCommand
+ * @typedef {{ path: string[], tool: string, usage: string, summary: string, needs?: string, example?: string, lists?: string, args?: string[], rest?: string, images?: boolean, jsonFormat?: true, flags?: Record<string, string>, files?: Record<string, string>, why?: (has: Set<string>) => string }} CliCommand
  */
 /** @type {readonly CliCommand[]} */
 export const CLI_COMMANDS = [
@@ -5774,7 +5918,8 @@ export const CLI_COMMANDS = [
   { path: ["calls"], tool: "list_model_calls", usage: "", summary: "model calls waiting for a Task Runner, and why each waits", why: () => LOCAL_WHY, needs: N_LOCAL },
   { path: ["calls", "pick"], tool: "pick_model_call", args: ["id"], usage: "<id>", summary: "reserve a call for your own Task Runners", why: pickWhy, needs: N_MAINT, example: `autocraft calls pick 123` },
   { path: ["calls", "unpick"], tool: "unpick_model_call", args: ["id"], usage: "<id>", summary: "end a pick", why: pickWhy, needs: N_MAINT },
-  { path: ["steer"], tool: "steer_model_call", args: ["id", "text"], usage: "<call> \"<text>\"", summary: "send a message to a model call while a Task Runner runs it: the runner writes it to the agent as a further user message; a call that is not running, or runs on a runner that cannot steer, reports it not delivered", why: repoWhy, needs: N_STEER, example: `autocraft steer 4711 "the PR has a new head; review that one"` },
+  { path: ["steer"], tool: "steer_model_call", args: ["id", "text"], usage: "<call> \"<text>\"", summary: "send a message to a model call while a Task Runner runs it: the runner writes it to the agent as a further user message; a call that is not running, or runs on a runner that cannot steer, reports it not delivered; `autocraft steer-status <call>` shows later whether it was delivered", why: repoWhy, needs: N_STEER, example: `autocraft steer 4711 "the PR has a new head; review that one"` },
+  { path: ["steer-status"], tool: "model_call_steers", args: ["id"], usage: "<call>", summary: "the messages sent to a model call, each with its seq, sender, created and delivered times and state: delivered, pending (its lease has not ended; a lost lease reads pending until the lease expiry ends it) or not delivered (that lease ended first; it is never sent again)", why: steerStatusWhy, needs: N_STEER, example: `autocraft steer-status 4711` },
   { path: ["calls", "mine"], tool: "my_work", usage: "", summary: "today's calls on your machine, and your Task Runners", why: () => "needs one of your Task Runners reporting in, while the server is in the user-local inference mode", needs: N_LOCAL },
   { path: ["settings"], tool: "my_settings", usage: "", summary: "your reserve, repos, interactive slots, manual only and Fix red main", why: () => "only maintainers and operators have settings", needs: N_MAINT },
   { path: ["settings", "set"], tool: "set_my_settings", usage: "[--reserve <5h> <weekly>] [--repos <a,b>|all] [--interactive-slots N] [--manual-only on|off] [--fix-red-main on|off] [--fix-red-main-repos <a,b>|all]", summary: "change them, as the Connect page does", why: () => "only maintainers and operators have settings", needs: N_MAINT, example: `autocraft settings set --manual-only off` },
@@ -5807,6 +5952,7 @@ export const CLI_COMMANDS = [
   { path: ["notes", "read"], tool: "mark_notes_read", args: ["item"], usage: "<item>", summary: "mark the notes to you on an item read", example: `autocraft notes read designcraft#1557` },
   { path: ["items"], tool: "my_items", usage: "", summary: "items waiting for your answer, and the ones you started or approved", example: `autocraft items` },
   { path: ["items", "search"], tool: "search_items", usage: "[--query Q] [--view V] [--repo R] [--kind K] [--state S] [--step S] [--label L] [--author A] [--since D] [--limit N] [--cursor C]", summary: "issues and PRs as the Items page lists them: a view, state, step, label, author or title words", example: `autocraft items search --repo designcraft --view waiting` },
+  { path: ["items", "export"], tool: "export_items", jsonFormat: true, usage: "--repo R [--since T] [--cursor C] [--format json]", summary: "every open issue and PR of a repository, plus those closed or merged since T (a day, or an ISO time with Z or an offset), up to 1,000 per page with the facts a dashboard shows; --json prints the JSON alone", example: `autocraft items export --repo designcraft --since 2026-12-01T00:00:00Z --json` },
   { path: ["items", "show"], tool: "read_item", args: ["item"], usage: "<item> [--refresh | --max-age-minutes M] [--wait-seconds S]", summary: "one issue or PR as GitHub shows it; --refresh reads it from GitHub again first, --max-age-minutes only when the copy is older", example: `autocraft items show designcraft#1557` },
   { path: ["commands"], tool: "help", usage: "", summary: "the commands AutoCraft takes, what each does and when it comes back to you", example: `autocraft commands` },
   { path: ["repos"], tool: "list_repos", usage: "", summary: "tracked repositories with their switch; for maintainers and operators, their settings" },
@@ -5814,18 +5960,23 @@ export const CLI_COMMANDS = [
   { path: ["repos", "fix-red-main"], tool: "set_fix_red_main", args: ["repo", "on"], usage: "<repo> on|off", summary: "approve or revoke Fix red main for a repository", why: repoWhy, needs: N_REPO, example: `autocraft repos fix-red-main designcraft on` },
   { path: ["repos", "optional-check"], tool: "set_optional_check", args: ["repo", "check", "optional"], usage: "<repo> <check> on|off", summary: "add or remove a check whose failure does not stop a merge", why: repoWhy, needs: N_REPO, example: `autocraft repos optional-check designcraft Lint on` },
   { path: ["repos", "build-feature"], tool: "set_build_feature", args: ["repo", "feature", "on"], usage: "<repo> <feature> on|off", summary: "switch a build feature for a repository", why: repoWhy, needs: N_REPO },
-  { path: ["repos", "merge-settings"], tool: "set_merge_settings", args: ["repo"], flags: { quiet: "quiet_minutes", hold: "hold_minutes", "hold-auto": "hold_auto" }, usage: "<repo> [--quiet M] [--hold M | --hold-auto] [--runs K] [--beta B]", summary: "set a repository's merge train settings: quiet time, hold limit, runs in flight, beta", why: repoWhy, needs: N_REPO, example: `autocraft repos merge-settings designcraft --quiet 2` },
-  { path: ["repos", "merge-dry-run"], tool: "set_merge_dry_run", args: ["repo", "on"], usage: "<repo> on|off", summary: "run a repository's merge queue dry (nothing pushed, opened or merged) or live", why: repoWhy, needs: N_REPO },
+  { path: ["repos", "merge-settings"], tool: "set_merge_settings", args: ["repo"], flags: { quiet: "quiet_minutes", hold: "hold_minutes", "hold-auto": "hold_auto" }, usage: "<repo> [--quiet M] [--hold M | --hold-auto] [--runs K] [--beta B]", summary: "set a repository's landing queue settings: quiet time, hold limit, runs in flight, beta", why: repoWhy, needs: N_REPO, example: `autocraft repos merge-settings designcraft --quiet 2` },
+  { path: ["repos", "merge-dry-run"], tool: "set_merge_dry_run", args: ["repo", "on"], usage: "<repo> on|off", summary: "run a repository's landing queue dry (nothing pushed, opened or merged) or live", why: repoWhy, needs: N_REPO },
   { path: ["repos", "merge-check"], tool: "set_merge_check", args: ["repo", "on"], usage: "<repo> on|off", summary: "post AutoCraft's merge check on a repository's pull requests, or stop", why: repoWhy, needs: N_REPO },
   { path: ["repos", "resume-breaker"], tool: "resume_breaker", args: ["breaker"], usage: "merge:<repo>|outside-surge", summary: "resume a tripped circuit breaker (outside-surge: operators only)", why: repoWhy, needs: N_REPO, example: `autocraft repos resume-breaker merge:designcraft` },
   { path: ["stats"], tool: "stats", usage: "", summary: "items per state and repository, tasks running now, and the last 7 days of tasks" },
-  { path: ["overview"], tool: "overview", usage: "", summary: "AutoCraft health: capacity, flow of work, throughput, merge trains, queues and service" },
+  { path: ["overview"], tool: "overview", usage: "", summary: "AutoCraft health: capacity, flow of work, throughput, landing queues, other queues and service" },
+  { path: ["monitor"], tool: "monitor", jsonFormat: true, usage: "[--repo R] [--since T] [--json]", summary: "what is wrong right now and where: current problems ranked by impact, landing queue lines and capacity, with --json the report as JSON (--since: an ISO time or 90m, 6h, 2d)", example: `autocraft monitor --since 2h` },
   { path: ["tokens"], tool: "list_tokens", usage: "", summary: "your MCP Connector tokens" },
   { path: ["tokens", "revoke"], tool: "revoke_token", args: ["id"], usage: "<id>", summary: "revoke one of your tokens (make one on the Connect page)" },
   { path: ["runners"], tool: "list_runners", usage: "", summary: "your Task Runners: id, name, machine, readiness, last seen, Max calls at once" },
   { path: ["runners", "rename"], tool: "rename_runner", args: ["id", "label"], usage: "<id> \"<name>\"", summary: "rename one", example: `autocraft runners rename 3 "laptop"` },
   { path: ["runners", "settings"], tool: "set_runner_settings", args: ["runner"], usage: "<id|name> --max-calls N", summary: "set one's Max calls at once: the most calls it runs together (1 to 64)", example: `autocraft runners settings laptop --max-calls 6` },
   { path: ["runners", "revoke"], tool: "revoke_runner", args: ["id"], usage: "<id>", summary: "remove one: its credential ends" },
+  { path: ["limits"], tool: "list_agent_limits", usage: "[--format json]", summary: "agents' per-login limits: the instance settings for live workspaces and build pods at once, and each login an operator set its own for", why: OPERATOR_WHY, needs: N_OPERATOR },
+  { path: ["limits", "set"], tool: "set_agent_limits", args: ["login"], usage: "<login> [--workspaces N] [--builds N]", summary: "set one login's own limit of live agent workspaces or agent build pods at once (0 clears it: the instance setting applies); audited", why: OPERATOR_WHY, needs: N_OPERATOR_COMMAND, example: `autocraft limits set kiri-n --workspaces 2 --builds 2` },
+  { path: ["discord", "channel"], tool: "set_discord_channel", args: ["channel_id"], usage: "<channel id> [--watched on|off] [--review on|off] [--runner on|off]", summary: "set a Discord channel's switches: watched, review (a review channel, where people without write access have their own pull requests and issues reviewed) and runner (allowed members connect their own restricted Task Runner there); audited", why: () => "only operators change the Discord settings (with a credential that sends commands)", needs: N_OPERATOR_COMMAND, example: `autocraft discord channel 1234567890 --review on` },
+  { path: ["discord", "runner-roles"], tool: "set_discord_runner_roles", args: ["guild_id"], rest: "role_ids", usage: "<guild id> <role id>... | <guild id> --role-ids \"\"", summary: "set the Discord roles that allow connecting a restricted Task Runner (exactly these; none: nobody can connect); audited", why: () => "only operators change the Discord settings (with a credential that sends commands)", needs: N_OPERATOR_COMMAND, example: `autocraft discord runner-roles 1234567890 2345678901` },
   { path: ["jobs"], tool: "list_jobs", usage: "[--state S] [--step S] [--limit N] [--cursor C]", summary: "pipeline jobs as on the Pipeline page", example: `autocraft jobs --state failed --limit 20` },
   { path: ["jobs", "cancel"], tool: "cancel_job", args: ["id"], usage: "<id>", summary: "cancel a pipeline job", why: repoWhy, needs: N_REPO, example: `autocraft jobs cancel 4711` },
   { path: ["tasks"], tool: "list_tasks", usage: "[--repo R] [--state S] [--limit N] [--cursor C]", summary: "build tasks as on the Tasks page (--state active: queued or running)", example: `autocraft tasks --repo designcraft --state active` },
@@ -5841,9 +5992,10 @@ export const CLI_COMMANDS = [
 
 /**
  * Server tools without a command: the task tools tell an MCP agent to run this runner's own commands, and create_token is
- * refused to a Task Runner credential, the one these commands use. `autocraft call <tool>` still reaches the task tools.
+ * refused to a Task Runner credential, the one these commands use; find_related_items has no command yet.
+ * `autocraft call <tool>` still reaches the task tools.
  */
-export const MCP_ONLY = ["next_task", "task_status", "create_token"];
+export const MCP_ONLY = ["next_task", "task_status", "create_token", "find_related_items"];
 
 const SERVER_GROUPS = new Set(CLI_COMMANDS.map((c) => c.path[0]));
 
@@ -6174,6 +6326,11 @@ async function cmdServer(group, argv) {
   }
   const { argv: rest, dir } = cmd.images ? takeSave(sub ? argv.slice(1) : argv) : { argv: sub ? argv.slice(1) : argv, dir: null };
   const { args, json } = parseToolArgs(tool, rest, cmd);
+  if (json && cmd.jsonFormat) {
+    const r = await client.call(tool.name, { ...args, format: "json" });
+    (r?.isError ? console.error : console.log)(contentText(r?.content));
+    return r?.isError ? 1 : 0;
+  }
   const r = await client.call(tool.name, args);
   if (cmd.tool === "list_merge_queue" && !json && !r?.isError) {
     const sum = queueSummary(contentText(r?.content));
@@ -6306,7 +6463,7 @@ const LOCAL_TAIL = [
 /** The help topic of each server command group; groups not named here are in "admin". */
 const GROUP_TOPIC = /** @type {Record<string, string>} */ ({
   do: "items", skill: "items", withdraw: "items", item: "items", history: "items", notes: "items", items: "items", commands: "commands",
-  queue: "queue", workspace: "workspaces", repos: "repos", prompts: "prompts", calls: "runner", steer: "runner", settings: "runner",
+  queue: "queue", workspace: "workspaces", repos: "repos", prompts: "prompts", calls: "runner", steer: "runner", "steer-status": "runner", settings: "runner",
 });
 
 /**
@@ -6406,7 +6563,7 @@ Exit codes
   (workspace gone or refused); 2 for a wrong command line. The output still lists each line's exit
   code. items search exits 0 with no results.`;
 
-const SERVER_NOTE = wrap("Server commands need Agent access for this Task Runner (the dashboard's Connect page, or `autocraft login <url> --answer`). Options not shown pass through as --<argument>; `autocraft call <tool> --help` lists them. Add --json for the raw result. Exit 0 done, 1 refused or failed, 2 wrong command line.", HELP_WIDTH).join("\n");
+const SERVER_NOTE = wrap("Server commands need Agent access for this Task Runner (the dashboard's Connect page, or `autocraft login <url> --answer`). Options not shown pass through as --<argument>; `autocraft call <tool> --help` lists them. Add --json for the raw result (`monitor` and `items export`: the tool's JSON alone). Exit 0 done, 1 refused or failed, 2 wrong command line.", HELP_WIDTH).join("\n");
 
 const COMMAND_WORDS = `Write them as you would on GitHub. A command runs only on an unambiguous instruction; otherwise
 nothing runs and the reply says what AutoCraft understood.
@@ -6554,7 +6711,7 @@ function commandHelp(words) {
   };
   const subs = docs.filter((c) => !shown.includes(c) && c.path.length > used);
   return [shown.map(block).join("\n\n"), ...(subs.length ? ["", `More under ${shown[0].path.slice(0, used).join(" ")}:`, ...subs.map((c) => `  ${usageOf(c)}`)] : []),
-    ...(shown[0].server ? ["", "Add --json for the raw result. Exit 0 done, 1 refused or failed, 2 wrong command line."] : [])].join("\n");
+    ...(shown[0].server ? ["", "Add --json for the raw result (`monitor` and `items export`: the tool's JSON alone). Exit 0 done, 1 refused or failed, 2 wrong command line."] : [])].join("\n");
 }
 
 /** `help [<topic> | <command> | --all]`. @param {string[]} words */
@@ -6593,15 +6750,19 @@ const ACCESS_PROXY_MESSAGE = "the server answered with a web page (a login page)
 /** Whether a response is an HTML page, which is what an access proxy's login answers with. @param {Response} res */
 const isHtml = (res) => /html/i.test(res.headers.get("content-type") ?? "");
 
-/** Downloads the server's current runner from /mcp/autocraft.mjs (the path an access proxy lets through), then the earlier paths. @param {string} server */
+/**
+ * Downloads the server's current runner from /mcp/autocraft.mjs (the path an access proxy lets through), then the earlier paths;
+ * `path` is the one it came from, which the status file keeps (HelperStatusFile.updateSource). @param {string} server
+ */
 async function downloadHelper(server) {
   let res = null;
   let html = false;
+  let from = "";
   for (const path of [ROUTES.helperMcp, ROUTES.helper, ROUTES.legacyHelper]) {
     let r;
     try { r = await fetch(`${server}${path}`, { signal: AbortSignal.timeout(60_000) }); } catch (e) { if (res) continue; throw e; }
     if (r.ok && isHtml(r)) { html = true; continue; }
-    if (r.ok) { res = r; break; }
+    if (r.ok) { res = r; from = path; break; }
     res ??= r;
     if (r.status !== 404 && r.status !== 401 && r.status !== 403 && r.status < 500) break;
   }
@@ -6612,7 +6773,20 @@ async function downloadHelper(server) {
   if (/^\s*<(!doctype|html)/i.test(text)) throw new Error(ACCESS_PROXY_MESSAGE);
   const version = /export const HELPER_VERSION = "([^"]+)"/.exec(text)?.[1];
   if (!version) throw new Error("the download is not an AutoCraft Task Runner");
-  return { text, version };
+  // Only a record of the path: a status file that cannot be written does not fail the download.
+  try { updateHelperStatus((s) => ({ ...s, updateSource: { path: from, at: Date.now() } })); } catch { /* the next download notes it */ }
+  return { text, version, path: from };
+}
+
+/**
+ * Where this runner's updates come from, as one line: the path past the access gate (/mcp/autocraft.mjs), which every runner reaches;
+ * the dashboard's /worker path, which the access gate in front of a dashboard blocks for people outside the team; or neither, when the
+ * update is installed by hand from the published release. @param {string | undefined} path
+ */
+export function updateSourceLine(path) {
+  if (path === ROUTES.helperMcp) return `updates download from ${ROUTES.helperMcp}, which the access gate leaves open`;
+  if (path === ROUTES.helper || path === ROUTES.legacyHelper) return `updates download from ${path}, behind the access gate: a runner outside the team cannot reach it, so install updates by hand from the published release`;
+  return "no update path of the server answers: install updates by hand from the published release";
 }
 
 /** Writes `text` beside this file and checks that it parses; returns the staged path (the caller renames or removes it). @param {string} text */
@@ -6663,6 +6837,16 @@ export function inGitCheckout(file) {
 export function selfUpdateDecision(o) {
   if (compareVersions(o.served, o.current) <= 0) return "current";
   return o.enabled && !o.inGit ? "update" : "available";
+}
+
+/**
+ * The runner version a held `work` checks for an update: `served` (the server's runner version from its last reply) when it
+ * is newer than the running `current`, else undefined (the same or an older version, or none known).
+ * @param {unknown} served @param {string} current
+ * @returns {string | undefined}
+ */
+export function heldUpdateHint(served, current) {
+  return typeof served === "string" && served !== "" && compareVersions(served, current) > 0 ? served : undefined;
 }
 
 /** `work` asks the server again this long after finding no newer runner, and at most this long after a failed download. */
@@ -6739,4 +6923,4 @@ export async function main(argv) {
 const self = fileURLToPath(import.meta.url);
 let direct = false;
 try { direct = !!process.argv[1] && realpathSync(process.argv[1]) === realpathSync(self); } catch { /* imported */ }
-if (direct) main(process.argv.slice(2)).then((code) => { process.exitCode = code; });
+if (direct) void main(process.argv.slice(2)).then((code) => { process.exitCode = code; });

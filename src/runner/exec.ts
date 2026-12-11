@@ -5,21 +5,23 @@ import type { JobUsage } from "../../web/src/api/types.ts";
 import { NoTakerError, setCallContext, StoppedError } from "../agents/call.ts";
 import { trackedNames } from "../repos.ts";
 import { AUTOPILOT_USER, KEY_ENABLED } from "./autopilot.ts";
-import { loadLiveConfig, readSettingsSnapshot, withSettingsSnapshot, type SettingsSnapshot } from "../data/control/index.ts";
+import { loadLiveConfig, settingsReading, withSettingsSnapshot, type SettingsSnapshot } from "../data/control/index.ts";
 import { loadJobUsage } from "../data/inference/index.ts";
 import { openJobPulse, type JobPulse, type JobResult } from "../data/jobs/index.ts";
 import { leaseSkipKeys, leaseSkips, pacedKey, skipItem } from "./leases.ts";
 import { jobRow, scrub, type JobRow } from "./jobs.ts";
 import { exitCodeOf } from "./lifecycle.ts";
-import { recordResult } from "../data/jobs/index.ts";
+import { markSavedVersion, recordResult } from "../data/jobs/index.ts";
 import { loadSteps, validateParams, type StepContext } from "./steps.ts";
 import { JOB_DEADLINE_ENV, SLICE_SHARE } from "./deadlines.ts";
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
+import { startPathFlush } from "../db/path-meter.ts";
 import { budgetLine, pacedAt, stopWrites, WritePacedError } from "../github/write.ts";
 import { jobItem } from "./job-items.ts";
 import { JOB_LEASE_ENV, JobScope, parseLeaseEnv } from "./job-scope.ts";
 import { ParkedError, parkJob, parksIn, PARKED_EXIT, stopParking, withParking, type ParkRequest } from "./park.ts";
+import { NEWER_STATE_EXIT, NewerStateError } from "./saved-state.ts";
 
 const liveWrites = async (db: Db): Promise<boolean> => { const c = await loadLiveConfig(db); return c.pipelineEnabled || c.drain; };
 
@@ -74,7 +76,7 @@ export function runJobScoped(id: number, o: { db: Db; scope: JobScope; deadlineM
   const body = scope.run(async (): Promise<number> => {
     try {
       // The job's row and what its step starts with, in one wave.
-      const { value: [row, tracked, settings], stats: loaded } = await db.meter(() => db.together(() => Promise.all([jobRow(db, id), trackedNames(db), readSettingsSnapshot(db)])));
+      const { value: [row, tracked, settings], stats: loaded } = await db.meter(() => db.together(() => Promise.all([jobRow(db, id), trackedNames(db), settingsReading(db)])));
       if (!row || row.state !== "running" || !row.started_at) {
         console.error(`job ${id} is not running`);
         return 2;
@@ -98,11 +100,20 @@ export function runJobScoped(id: number, o: { db: Db; scope: JobScope; deadlineM
       };
       const step = db.meter(() => runJob(db, id, row, { runs, usageJson, fail, pulse, tracked, settings, deadlineMin: o.deadlineMin }));
       void step.then(settle, settle);
-      const { value: { code, result, park }, stats } = await step;
-      // The outcome, the last progress and counts, and what the job cost the database, in one write; then a parked run's park.
+      const { value: { code, result, park, newer }, stats } = await step;
+      // The outcome, the last progress and counts, and what the job cost the database, in one write; then a parked run's park, or
+      // the version a handed-over job's saved state has, so a build older than it does not claim the job again.
       ran.ending = (async () => {
         const patch = await pulse.end();
-        await recordResult(db, id, { ...result, patch, stats: { statements: loaded.statements + stats.statements, roundTrips: loaded.roundTrips + stats.roundTrips, ms: loaded.ms + stats.ms, effects: stats.effects } });
+        await recordResult(db, id, { ...result, patch, stats: {
+          statements: loaded.statements + stats.statements, roundTrips: loaded.roundTrips + stats.roundTrips, ms: loaded.ms + stats.ms, effects: stats.effects,
+          // By call site, added to the record of the job's earlier runs that its row had at the start.
+          sites: [loaded.sites, stats.sites], sitesBefore: row.db_sites, countsBefore: row,
+        } });
+        if (newer !== undefined) {
+          await markSavedVersion(db, id, newer);
+          console.log(`${new Date().toISOString()} its saved state is version ${newer}, newer than this build: handed over`);
+        }
         ran.code = park ? await parked(db, id, park) : code;
       })();
       await ran.ending;
@@ -176,10 +187,14 @@ export async function execJob(id: number): Promise<number> {
   const scope = new JobScope(id, (t) => void process.stdout.write(t), lease);
   const deadlineMin = Number(process.env[JOB_DEADLINE_ENV]);
   const job = runJobScoped(id, { db, scope, deadlineMin: deadlineMin > 0 ? deadlineMin : null });
+  // Its per-path rows go to the runner over the IPC channel it listens through each minute, so a job that is killed or runs for
+  // hours loses at most a minute of them; without a channel they are written here (src/db/path-meter.ts).
+  const paths = startPathFlush(db, "job", { toParent: true });
   let stopping = false;
   process.once("SIGTERM", () => {
     stopping = true;
-    void job.stop().then((code) => {
+    void job.stop().then(async (code) => {
+      await paths.stop();
       scope.end({ cut: true });
       process.on("SIGTERM", () => {});
       try { process.kill(-process.pid, "SIGTERM"); } catch { /* not a group leader (a command-line run) */ }
@@ -192,11 +207,16 @@ export async function execJob(id: number): Promise<number> {
   // The runner exits this process now: the after-commit work of the writes the step left running in the background
   // (re-checks, a gate build cancel, the re-step of an item) would be lost, so it ends first.
   await db.settled();
+  // Its last per-path rows go to the runner, or are written here without a channel.
+  await paths.stop();
   return code;
 }
 
-/** How a job's step ended: the exit code and what its row records; `park` when its run parked (src/runner/park.ts). */
-type Ended = { code: number; result: JobResult; park?: ParkRequest };
+/**
+ * How a job's step ended: the exit code and what its row records; `park` when its run parked (src/runner/park.ts), `newer` (the
+ * version found) when its run found saved state newer than this build (src/runner/saved-state.ts).
+ */
+type Ended = { code: number; result: JobResult; park?: ParkRequest; newer?: number };
 
 /**
  * Writes a parked run's park: PARKED_EXIT once the job is `waiting`, or `queued` again because its wait ended meanwhile; 1 when it
@@ -229,7 +249,7 @@ async function runJob(db: Db, id: number, row: JobRow, o: { runs: Set<string>; u
   const sliceMs = o.deadlineMin !== null ? o.deadlineMin * 60_000 * SLICE_SHARE : null;
   const ctx: StepContext = {
     db,
-    job: { id, requestedBy: row.requested_by, startedAt, resumes: Number(row.resumes ?? 0) },
+    job: { id, requestedBy: row.requested_by, startedAt, resumes: Number(row.resumes ?? 0), requestedAt: row.requested_at },
     params,
     async progress(text) {
       const t = Date.now();
@@ -247,6 +267,7 @@ async function runJob(db: Db, id: number, row: JobRow, o: { runs: Set<string>; u
     stopping: async () => await ctx.cancelled() || (row.requested_by === AUTOPILOT_USER && !(await loadLiveConfig(db)).pipelineEnabled),
     // The pulse reads the row's started_at, the runner's claim time, which the deadline counts from.
     timeUp: async () => sliceMs !== null && await pulse.timeUp(sliceMs),
+    sliceEndsAt: () => (sliceMs === null ? null : Date.parse(startedAt) + sliceMs),
   };
   setCallContext({ jobId: id, step: step.name, stage: step.stage, class: step.priority ?? 0, ...(typeof params.repo === "string" && { repo: params.repo }), cancelled: ctx.cancelled,
     // Model calls (local and remote) are withdrawn when the pipeline is switched off, not during a drain: running jobs finish with their calls.
@@ -261,6 +282,8 @@ async function runJob(db: Db, id: number, row: JobRow, o: { runs: Set<string>; u
     return { code: 0, result };
   } catch (e) {
     if (e instanceof ParkedError) return { code: PARKED_EXIT, park: e.req, result: { usage: await usageJson(), ...(leaseSkips() ? { leaseSkips: leaseSkips(), leaseSkipKeys: leaseSkipKeys() } : {}) } };
+    // Saved state newer than this build: no failure; endJob puts the job back in the queue for a newer worker.
+    if (e instanceof NewerStateError) return { code: NEWER_STATE_EXIT, newer: e.version, result: { usage: await usageJson(), ...(leaseSkips() ? { leaseSkips: leaseSkips(), leaseSkipKeys: leaseSkipKeys() } : {}) } };
     if (e instanceof StoppedError || e instanceof NoTakerError) {
       const summary = e instanceof NoTakerError ? `skipped: ${e.message}` : "stopped: the pipeline was switched off";
       const result = { usage: await usageJson(), ...(leaseSkips() ? { leaseSkips: leaseSkips(), leaseSkipKeys: leaseSkipKeys() } : {}), summary };

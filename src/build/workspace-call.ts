@@ -5,8 +5,8 @@ import type { CallLane } from "../data/runners/index.ts";
 import type { ItemRef } from "../../web/src/api/types.ts";
 import type { Db } from "../db/index.ts";
 import { ITEM_SERVER } from "../itemtools/index.ts";
-import { REFERENCE_SERVER } from "../remote/bundle.ts";
-import { enqueueCall, enqueueDomain } from "../remote/calls.ts";
+import { CONSUMERS_SERVER, REFERENCE_SERVER } from "../remote/bundle.ts";
+import { enqueueBoundCall, enqueueCall, enqueueDomain } from "../remote/calls.ts";
 import { domainWrite } from "../db/domain-write.ts";
 import { workspaceDomain } from "../db/domains.ts";
 import { callLevel } from "../remote/level.ts";
@@ -19,7 +19,7 @@ import { OWN_CALLS, WORKSPACE_SERVER } from "./workspace-tools.ts";
 import { diffStat, LIVE_STATES } from "./workspaces.ts";
 
 /** Servers a workspace session may have beside `workspace`. A function: these modules import each other, so a constant could be read before its module ran. */
-const extraServer = (name: string): boolean => name === ITEM_SERVER || name === REFERENCE_SERVER;
+const extraServer = (name: string): boolean => name === ITEM_SERVER || name === REFERENCE_SERVER || name === CONSUMERS_SERVER;
 
 export type WorkspaceCallRequest = {
   workspaceId: number;
@@ -40,7 +40,7 @@ export type WorkspaceCallRequest = {
   items: ItemRef[];
   level?: number;
   maxAttempts?: number;
-  /** Other per-lease servers: items, reference (with `referenceRepo`). */
+  /** Other per-lease servers: items, reference (with `referenceRepo`), consumers (of the repo of the first of `items`). */
   servers?: string[];
   referenceRepo?: string;
   /** Keep the harness session so a follow-up turn (`parentId`) can continue it. */
@@ -52,6 +52,8 @@ export type WorkspaceCallRequest = {
   boundSlot?: boolean;
   /** The interactive lane (NewCall.lane). */
   lane?: CallLane;
+  /** With forLogin: a turn of a restricted review's run (NewCall.restricted). */
+  restricted?: boolean;
   /**
    * The workspace tools the session may call, with every tool of the other servers; absent: all of them. An empty list allows no
    * tool at all (a turn that only corrects its reply); the tool list stays, so a resumed session's prompt cache still matches.
@@ -113,7 +115,7 @@ export async function queueWorkspaceCall(db: Db, r: WorkspaceCallRequest): Promi
     const id = await enqueueCall(db, {
       promptId: r.promptId, promptVersion: r.promptVersion, tier: r.tier, effort: r.effort, askedModel: r.model, items: r.items, level, maxAttempts: r.maxAttempts ?? 1,
       ...(r.parentId !== undefined && { parentId: r.parentId }), ...(referenceRepo && { referenceRepo }),
-      ...(r.forLogin !== undefined && { forLogin: r.forLogin, boundSlot: r.boundSlot === true }), ...(r.lane && { lane: r.lane }),
+      ...(r.forLogin !== undefined && { forLogin: r.forLogin, boundSlot: r.boundSlot === true, ...(r.restricted && { restricted: true }) }), ...(r.lane && { lane: r.lane }),
       bundle, workspaceId: r.workspaceId,
     });
     // Bound after the enqueue: a resumed job adopts its earlier call, which is then the one bound already.
@@ -122,6 +124,27 @@ export async function queueWorkspaceCall(db: Db, r: WorkspaceCallRequest): Promi
     });
     return id;
   });
+}
+
+/**
+ * queueWorkspaceCall for a call that holds its workspace alone (no sibling), noted as the latest call of task run `runId` in the
+ * same write (src/remote/calls.ts enqueueBoundCall): on Postgres one round trip. Null, queuing nothing, when the run's task no longer
+ * runs or the run ended; a 409 when the workspace is not live or another call holds it.
+ */
+export async function queueNotedWorkspaceCall(db: Db, r: WorkspaceCallRequest, runId: number): Promise<number | null> {
+  if (r.sibling || r.forLogin === undefined) throw new BuildError(400, "a noted workspace call holds its workspace alone, on a bound Task Runner");
+  const { bundle, referenceRepo } = workspaceCallBundle(r);
+  // The claim level is read in the queueing statement, from the call's item.
+  const out = await enqueueBoundCall(db, {
+    promptId: r.promptId, promptVersion: r.promptVersion, tier: r.tier, effort: r.effort, askedModel: r.model, items: r.items, maxAttempts: r.maxAttempts ?? 1,
+    ...(r.parentId !== undefined && { parentId: r.parentId }), ...(referenceRepo && { referenceRepo }),
+    forLogin: r.forLogin, boundSlot: r.boundSlot === true, ...(r.restricted && { restricted: true }), ...(r.lane && { lane: r.lane }),
+    bundle, workspaceId: r.workspaceId,
+  }, { runId, locks: [workspaceDomain(r.workspaceId)], liveStates: LIVE_STATES });
+  if ("id" in out) return out.id;
+  const why = out.refused;
+  if (why.why === "stopped") return null;
+  throw new BuildError(409, why.why === "not-live" ? `workspace ${r.workspaceId} is not live` : `workspace ${r.workspaceId} is in use by call ${why.other}, which is ${why.state}`);
 }
 
 const hhmm = (iso: string): string => `${iso.slice(11, 16)} UTC`;

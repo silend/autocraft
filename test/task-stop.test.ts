@@ -12,13 +12,14 @@ import { createTask } from "../src/build/tasks.ts";
 import { getWorkspace } from "../src/build/workspaces.ts";
 import { loadTasks } from "../src/data/build/index.ts";
 import { ensureItemRow } from "../src/data/item/index.ts";
-import { bindTaskSession, insertRun, insertSession, insertTask, moveTask, sessionsOf } from "../src/data/task/index.ts";
+import { bindTaskSession, insertRun, insertSession, insertTask, liveSession, moveTask, sessionsOf, updateSession } from "../src/data/task/index.ts";
 import { podsOf } from "../src/item/facts.ts";
 import type { EnvRecord } from "../src/data/build/index.ts";
 import { awaitBuildTask, LINT_STEP } from "../src/task/build-check.ts";
 import { PUSH_CHECK_ID } from "../src/task/push-check.ts";
-import { sweepSessions } from "../src/task/session.ts";
-import { endItemSessions, stopTasks } from "../src/task/stop.ts";
+import { endSession, sweepSessions } from "../src/task/session.ts";
+import type { WorkspaceDeps } from "../src/task/workspace.ts";
+import { endItemSessions, endSessionWork, stopTasks } from "../src/task/stop.ts";
 
 const HEAD = "a".repeat(40);
 const item = { repo: "open-app", number: 7 };
@@ -97,6 +98,45 @@ test("the session sweep ends sessions nothing uses again and keeps those a runni
   await insertSession(db, { item: closed, form: "push", workspaceId: null, head: null, lastCallId: null, startedAt: now });
   assert.equal(await sweepSessions(db, now), 1, "a closed item's pushing session ends");
   assert.equal((await sessionsOf(db, item)).find((s) => s.id === making.id)!.state, "live");
+  await db.close();
+});
+
+test("ending a session read before its workspace request committed ends the new workspace and its call too", async () => {
+  const { db, now, workspace, call, state } = await setup();
+  const first = await workspace();
+  const stale = await insertSession(db, { item, form: "read-only", workspaceId: String(first), head: HEAD, lastCallId: null, startedAt: now });
+  // The session's workspace request commits after the read: a new workspace, with a call bound to it.
+  const second = await workspace();
+  assert.ok(await updateSession(db, stale.id, { workspaceId: String(second) }));
+  const bound = await call(second);
+
+  assert.ok(await db.write(async () => await endSessionWork(db, stale, now, "withdrawn: the item stopped")));
+  assert.equal((await sessionsOf(db, item)).find((s) => s.id === stale.id)!.state, "ended");
+  assert.equal((await getWorkspace(db, first))!.state, "ended", "the workspace read ends");
+  assert.equal((await getWorkspace(db, second))!.state, "ended", "the workspace the ended row held ends too");
+  assert.equal(await state(bound), "failed", "the call bound to it is withdrawn");
+  await db.close();
+});
+
+test("ending a pushing session read before its workspace request committed releases both workspaces", async () => {
+  const { db, now, workspace } = await setup();
+  const first = await workspace();
+  const { id } = await insertSession(db, { item, form: "push", workspaceId: String(first), head: HEAD, lastCallId: null, startedAt: now });
+  const read = (await liveSession(db, item, "push"))!;
+  // The session's workspace request commits after the read.
+  const second = await workspace();
+  assert.ok(await updateSession(db, id, { workspaceId: String(second) }));
+  const released: string[] = [];
+  const fake: WorkspaceDeps = {
+    async workspaceFor() { throw new Error("no workspace is asked for"); },
+    async placeInputs() {},
+    async readChange() { return null; },
+    async releaseWorkspace(_db, ws) { released.push(ws.id); },
+  };
+
+  await endSession(db, read, now, fake);
+  assert.equal((await sessionsOf(db, item)).find((s) => s.id === id)!.state, "ended");
+  assert.deepEqual(released.sort(), [String(first), String(second)].sort(), "the workspace read and the one the ended row holds are both released");
   await db.close();
 });
 

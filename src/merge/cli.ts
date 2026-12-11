@@ -10,6 +10,7 @@ import { mergeDryRun, setMergeDryRun } from "./dry-run.ts";
 import { MERGE_CHECK_NAME, mergeCheckOn } from "./check.ts";
 import { checksSummary, waitText } from "./car-feed.ts";
 import { carLinesWithCi, closeWaitNow, closeWaitText } from "./queue-view.ts";
+import { aloneText } from "./train/risk.ts";
 import { landingText, loadLandingHistory, nextCarText, planLandings } from "./landing.ts";
 import { loadMergeReport, reportText } from "./report.ts";
 import { mergeSettingsOf, mergeSettingsText, saveMergeSettings, type MergeSettingsPatch } from "./settings.ts";
@@ -43,8 +44,8 @@ function parse(args: string[]): Args {
 export const commands = {
   merge: {
     summary: "merge queue --repo R: the repo's queued PRs in merge order, its cars (car n, its integration PR, CI minutes left) and what the next car waits for; "
-      + "merge report --repo R [--days N] [--json]: its merge report per day with the train's CI time, approval rate, ejection share, runner queue time, CI minutes, culprit accuracy and known flakes; "
-      + "merge settings --repo R [--quiet M] [--hold M|auto] [--runs K] [--beta B] [--takeover-hours H]: show or set its train settings and the hours after which AutoCraft takes over a standing changes-requested review (0: off); "
+      + "merge report --repo R [--days N] [--json]: its merge report per day with the landing queue's CI time, approval rate, ejection share, runner queue time, CI minutes, culprit accuracy and known flakes; "
+      + "merge settings --repo R [--quiet M] [--hold M|auto] [--runs K] [--beta B] [--takeover-hours H]: show or set its landing queue settings and the hours after which AutoCraft takes over a standing changes-requested review (0: off); "
       + "merge dry-run --repo R [on|off]: show or set its dry run; merge flakes --repo R forget E: forget one known flake",
     async run(args: string[]): Promise<void> {
       const a = parse(args);
@@ -88,7 +89,7 @@ export const commands = {
 };
 
 /** The repo's queue in merge order (each PR's car or place and its state line), its cars bottom first, and the close rule's wait. */
-async function queueText(db: Db, repo: string, now: Date): Promise<string> {
+export async function queueText(db: Db, repo: string, now: Date): Promise<string> {
   const [queue, train] = await Promise.all([queueOf(db, repo), loadTrain(db, repo)]);
   const [vs, { lines: cars, ciMs }, wait, history] = await Promise.all([
     views(db, queue.entries.map((e) => e.item)), carLinesWithCi(db, train, now, true), closeWaitNow(db, queue, train, now), loadLandingHistory(db, repo),
@@ -100,10 +101,12 @@ async function queueText(db: Db, repo: string, now: Date): Promise<string> {
     const car = carOf.get(e.item.number);
     const where = car ? `car ${car.index}${car.pr === null ? "" : ` (#${car.pr})`}` : "waiting";
     lines.push(`  ${i + 1}. #${e.item.number} ${e.redMain ? "red main, " : ""}${where}: ${vs.get(itemId(e.item))?.line ?? ""}`);
+    if (e.alone?.length) lines.push(`     rides alone: ${aloneText(e.alone)}`);
   });
   for (const c of cars) {
     const ci = c.minutesLeft === null ? "no CI yet" : `about ${c.minutesLeft} min of CI left`;
     lines.push(`  car ${c.index}${c.pr === null ? "" : ` (#${c.pr})`}: ${c.branch} (${c.state}, ${ci}): ${c.members.map((n) => `#${n}`).join(", ")}`);
+    if (c.alone) lines.push(`    rides alone: ${c.alone}`);
     lines.push(`    waits on: ${waitText(c.wait)}; checks: ${checksSummary(c.checks)}; ${landingText(plan.cars.get(c.id) ?? null)}`);
   }
   if (plan.next) lines.push(`  next car: ${nextCarText(plan.next)}`);

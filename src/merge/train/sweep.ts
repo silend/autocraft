@@ -4,6 +4,7 @@ import { loadCars, loadEndedCarBranches, markCarBranchesGone } from "../../data/
 import { guardRepo } from "../../github/guard.ts";
 import { refreshChecks } from "../../github/pr-checks.ts";
 import { ghDeleteOwnBranch, refusedForGood, WritePacedError, type Writer } from "../../github/write.ts";
+import { movedFrom } from "./outside.ts";
 import type { PassCtx, Train } from "./types.ts";
 
 /** Most integration branches one pass deletes; the rest go in the next passes. */
@@ -12,7 +13,7 @@ export const BRANCH_SWEEP = 10;
 /**
  * Closes the PR of each ended car that is still open (a close that failed when the car ended is tried again here; a merged car's PR
  * GitHub marks merged once its tip is on the default branch, so it is left to that), then deletes the integration branches of ended
- * cars whose PR is merged or closed, or that never opened one. A delete GitHub refuses for good (a branch on a fork the app cannot write to, 403/404/422) ends the attempt: the branch is left in place and
+ * cars whose PR is merged or closed, or that never opened one, but the red car a moved car came from (failure.ts moveRed). A delete GitHub refuses for good (a branch on a fork the app cannot write to, 403/404/422) ends the attempt: the branch is left in place and
  * recorded as gone. A transient failure (5xx, network, rate limit, paced) is tried again in the next pass. Cleanup of
  * AutoCraft's own branches passes whatever the switches say (close-own).
  */
@@ -20,7 +21,16 @@ export async function sweep(ctx: PassCtx, train: Train): Promise<void> {
   if (ctx.dryRun) return;
   const repo = ctx.repo;
   const active = new Set(train.cars.map((c) => c.id));
-  const ended = (await loadEndedCarBranches(ctx.db, repo, BRANCH_SWEEP * 5)).filter((b) => !active.has(b.id));
+  // The branch of the red car a moved car came from stays while the moved car does: its triage reads the red car's tip. A moved car
+  // rebuilt while it waits for its triage (outside.ts rebuildUnder) names the old moved car as its parent: the walk goes back to it.
+  const kept = new Set<number>();
+  for (const c of train.cars) {
+    if (!c.moved) continue;
+    const red = await movedFrom(ctx.db, c);
+    if (red.id !== c.id) kept.add(red.id);
+  }
+  const early = ctx.early && [...ctx.early.cars].every((id) => active.has(id)) ? ctx.early.ended : null;
+  const ended = (early ?? await loadEndedCarBranches(ctx.db, repo, BRANCH_SWEEP * 5)).filter((b) => !active.has(b.id));
   if (!ended.length) return;
   const prs = [...new Set(ended.flatMap((b) => (b.prNumber === null ? [] : [b.prNumber])))];
   const live = new Map((prs.length ? await refreshChecks(ctx.db, ctx.deps.querier, repo, prs) : []).map((c) => [c.number, c.state]));
@@ -37,7 +47,7 @@ export async function sweep(ctx: PassCtx, train: Train): Promise<void> {
       }
     }
   }
-  const due = ended.filter((b) => b.prNumber === null || (live.get(b.prNumber) ?? "OPEN") !== "OPEN").slice(0, BRANCH_SWEEP);
+  const due = ended.filter((b) => !kept.has(b.id)).filter((b) => b.prNumber === null || (live.get(b.prNumber) ?? "OPEN") !== "OPEN").slice(0, BRANCH_SWEEP);
   if (!due.length) return;
   const g = await guardRepo(ctx.db, repo, "close-own", "pipeline");
   if ("refused" in g) { ctx.log(`  ${g.refused}`); return; }

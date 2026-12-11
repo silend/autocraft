@@ -7,7 +7,7 @@
 // control characters; images are only checked for their signature and size, never decoded.
 import { createHash } from "node:crypto";
 import type { Db } from "../db/index.ts";
-import { addWorkspaceCalls, loadCallAccounting, loadToolCalls, loadWorkspaces, markCalls, patchWorkspaces } from "../data/build/index.ts";
+import { addWorkspaceCalls, loadCallAccounting, loadToolCalls, loadWorkspaces, markCalls, writeToolCall } from "../data/build/index.ts";
 import type { WorkspaceCallRow } from "../data/build/index.ts";
 import { loadRunAllowedTools } from "../data/runners/index.ts";
 import type { ExecOptions, KubeApi } from "./kube-api.ts";
@@ -16,10 +16,12 @@ import {
   READ_LINE_CHARS, seconds, SESSION_IMAGES, SRC_ROOT, TOOL_DEFINITIONS, WORK_ROOT, type Args, type Rect, type WorkspaceToolName,
 } from "./workspace-tool-specs.ts";
 import { adoptSeedFetches, DEPENDENCIES_CALL_MS, fetchDependencies, latestSeedFetch, NEEDS_DEPENDENCIES, NO_MIRROR_NOTE, seedFetchWait, STILL_FETCHING } from "./workspace-fetch.ts";
-import { READY_LIMIT_MS } from "./workspace-launch.ts";
+import { READY_FALLBACK_MS, READY_LIMIT_MS } from "./workspace-launch.ts";
+import { WakeWatch, wakeKey, wakeListening } from "../data/jobs/index.ts";
 import { isHeavyCommand, workspaceCpu, workspaceCpuIo } from "./workspace-cpu.ts";
 import { BUILD_CONTAINER } from "./workspace-pods.ts";
-import { awaitBuildStart, buildCallWait, buildEnd, buildPodOf, buildPodsOn, keepMoving, markKilled, NO_OUTPUT, resumeMoved, runsInBuildPod, startBuildPod, stopBuildCall, workspaceHelperBuilds, type BuildCommand } from "./workspace-build.ts";
+import { awaitBuildStart, buildCallWait, buildEnd, buildPodOf, buildPodsOn, buildTreeChange, keepMoving, markKilled, NO_OUTPUT, resumeMoved, runsInBuildPod, startBuildPod, stopBuildCall, workspaceHelperBuilds, type BuildCommand } from "./workspace-build.ts";
+import { remakeWait } from "./workspace-move.ts";
 import { releaseAgentBuildSlot } from "./agent-build-slots.ts";
 import type { InfraLayer } from "../task/contract.ts";
 import { CALL_GRACE_MS, cleanOutput, EXEC_START, ExecStartError, isWorkspaceInfra, resumeWorkspace, startedHelper, takeCallNumber, type StartedRaw, type WsHeader, type WsRaw } from "./workspaces.ts";
@@ -95,9 +97,11 @@ type Acct = { ms?: number; bytes?: number; bg?: 1; limit?: number; ref?: number;
 /**
  * A command handed back to the session while the job goes on making its build pod (quota, an agent build slot): what makes the
  * pod again when a restarted job lost that wait (the row's args cut long strings). Stored on its row, never shown to the session;
- * `stdin`: the command has stdin, which the first look wrote to the volume.
+ * `stdin`: the command has stdin, which the first look wrote to the volume. `pod`, `baseCommit`, `restoredAt`: the tree it was
+ * queued for (workspace-build.ts BuildTree), so a job that makes the pod again after a restart does not run it on another tree;
+ * a row stored before they were kept has none of them.
  */
-type Later = { cwd: string; command: string; limitSec: number; stdin?: true };
+type Later = { cwd: string; command: string; limitSec: number; stdin?: true; pod?: string; baseCommit?: string | null; restoredAt?: string | null; notRun?: string };
 /**
  * `infra`: AutoCraft's infrastructure failed the call, not the session's work; `layer`: which layer, when the tool knows it;
  * `start`: the call hit a start deadline, of its exec into the pod (`exec`) or of the relay waiting for its result (`relay`);
@@ -208,9 +212,12 @@ class Gate {
 /**
  * One session's tools on one workspace: argument checks, per-session limits, concurrency and the exec into the pod.
  * The owning job keeps one instance per workspace for the session's life. `call` settles the row itself: state
- * done (failed when the exec could not run) and `result` = the WorkspaceToolResult as JSON, plus `acct` bookkeeping.
+ * done (failed when the exec could not run) and `result` = the WorkspaceToolResult as JSON, plus `acct` bookkeeping; with
+ * `wake`, the same write wakes the dashboard's wait on the row (`settlesRows`).
  */
 export class WorkspaceSession {
+  /** `call` settles its row and, given `wake`, wakes the row's waiter in the same write, unless it throws. */
+  readonly settlesRows = true;
   readonly db: Db;
   readonly api: KubeApi;
   readonly workspaceId: number;
@@ -234,6 +241,8 @@ export class WorkspaceSession {
   private readonly startedAt = new Map<number, string | null>();
   /** The model runs whose first call that needs the dependencies has been made: the missing-crates note goes to that call only. */
   private readonly depsChecked = new Set<number | null>();
+  /** Rows as their claim left them (running, no call number yet), until the session starts or settles them: no read finds more. */
+  private readonly claimed = new Set<number>();
 
   constructor(db: Db, api: KubeApi, workspaceId: number) {
     this.db = db;
@@ -245,17 +254,23 @@ export class WorkspaceSession {
    * Runs tool `name` with `args` for the queued workspace_calls row `row` and returns its result; never throws for a tool error.
    * `waitUntil` (epoch ms, default WAIT_LIMIT.ms from now) ends the waits before the call's exec starts: past it the call is not run.
    * `sibling`: the row is a read-only sibling call's (a review's specialist pass), which does not wait for the seed's fetch.
+   * `claimed`: the row was just claimed for this call (its run, its start, the workspace's state then), so it is not read again.
+   * `wake`: the channel the settle wakes the row's waiter on.
    */
-  async call(name: string, args: unknown, row: number, o: { waitUntil?: number; sibling?: boolean } = {}): Promise<WorkspaceToolResult> {
+  async call(name: string, args: unknown, row: number, o: { waitUntil?: number; sibling?: boolean; claimed?: ClaimedRow; wake?: string } = {}): Promise<WorkspaceToolResult> {
     await (this.loaded ??= this.load().catch((e: unknown) => {
       this.loaded = null;
       throw e;
     }));
     // A row that already has its result (a job restarted after settling it) is answered from it, never run again.
-    const prior = await this.rowOf(row);
+    const prior = o.claimed ? { state: "running", started_at: o.claimed.startedAt, run_id: o.claimed.runId, result: null } : await this.rowOf(row);
+    if (o.claimed) this.claimed.add(row);
     this.startedAt.set(row, prior?.started_at ?? null);
     const stored = prior && (prior.state === "done" || prior.state === "failed") ? storedResult(prior.result) : null;
-    if (stored) return stored;
+    if (stored) {
+      if (o.wake) await this.db.notify(o.wake, String(row));
+      return stored;
+    }
     this.runs.set(row, prior?.run_id ?? null);
     const { counted } = this.budget(row);
     let out: Out;
@@ -270,8 +285,9 @@ export class WorkspaceSession {
       try {
         if (!isToolName(name)) throw new Refused(`there is no workspace tool ${JSON.stringify(name.slice(0, 64))}`);
         const checked = checkArgs(name, args);
-        // The shared wait goes on for the calls after this one.
-        await unlessAborted(this.whenReady(), waits.signal, () => `the workspace is coming back${this.readyState ? ` (${this.readyState})` : ""}`);
+        // The shared wait goes on for the calls after this one. A workspace the claim found ready needs none.
+        if (o.claimed?.workspaceState === "ready") this.readyState = "ready";
+        else await unlessAborted(this.whenReady(), waits.signal, () => `the workspace is coming back${this.readyState ? ` (${this.readyState})` : ""}`);
         // A tool that needs the dependencies waits for the seed's fetch, which runs beside the model call; a sibling's is told
         // at once that the fetch still runs, so a review's passes never sit on it.
         const held = NEEDS_DEPENDENCIES.has(name) ? await seedFetchWait(this.db, this.workspaceId, { noWait: o.sibling === true, signal: waits.signal }) : null;
@@ -299,12 +315,11 @@ export class WorkspaceSession {
     const { acct, infra, layer, start, later, ...result } = out;
     const at = new Date().toISOString();
     // Only a row still open: one the relay already answered (its deadline passed) keeps what the session was told.
-    await markCalls(this.db, [{
-      id: row, where: ["queued", "running"],
-      set: { state, result: JSON.stringify({ ...result, ...(acct ? { acct } : {}), ...(infra && { infra, ...(layer && { layer }) }), ...(start && { start }), ...(later && { later }) }), started_at: this.startedAt.get(row) ?? at, finished_at: at },
-    }]);
+    this.claimed.delete(row);
+    await writeToolCall(this.db, this.workspaceId, row, ["queued", "running"],
+      { state, result: JSON.stringify({ ...result, ...(acct ? { acct } : {}), ...(infra && { infra, ...(layer && { layer }) }), ...(start && { start }), ...(later && { later }) }), started_at: this.startedAt.get(row) ?? at, finished_at: at },
+      { touch: at, touchWhen: "always", ...(o.wake && { wake: o.wake }) });
     this.startedAt.delete(row);
-    await this.touch();
     return result;
   }
 
@@ -377,24 +392,27 @@ export class WorkspaceSession {
 
   /**
    * Returns once the workspace is ready. A parked one is resumed (a new pod, on its volume or rebuilt from the checkpoint);
-   * one that is starting or seeding is waited for, up to the launcher's own limit.
+   * one that is starting or seeding is waited for, up to the launcher's own limit. The wait ends at the workspace's wake (it left
+   * its start: src/data/build/workspaces.ts moveWorkspaces) with READY_FALLBACK_MS behind it, or every READY_POLL_MS while wakes
+   * do not reach the process.
    */
   private async untilReady(): Promise<void> {
     const from = Date.now();
-    for (;;) {
-      const w = (await loadWorkspaces(this.db, { ids: [this.workspaceId] })).get(this.workspaceId);
-      this.readyState = w?.state ?? null;
-      if (w?.state === "ready") return;
-      if (!w || w.state === "ended" || w.state === "failed") throw new Refused(`the workspace is ${w?.state ?? "gone"}${w?.error ? ` (${w.error})` : ""}; submit your work`);
-      if (w.state === "parked" && !await resumeWorkspace(this.db, this.workspaceId)) throw new Refused(`the workspace could not be resumed${w.error ? ` (${w.error})` : ""}; submit your work`);
-      if (Date.now() - from > READY_LIMIT_MS) throw new Error(`the workspace did not come back within ${Math.round(READY_LIMIT_MS / 60_000)} min (still ${w.state})`);
-      await new Promise((r) => setTimeout(r, READY_POLL_MS));
+    const watch = new WakeWatch(this.db, [wakeKey.workspace(this.workspaceId)]);
+    try {
+      for (;;) {
+        const w = (await loadWorkspaces(this.db, { ids: [this.workspaceId] })).get(this.workspaceId);
+        this.readyState = w?.state ?? null;
+        if (w?.state === "ready") return;
+        if (!w || w.state === "ended" || w.state === "failed") throw new Refused(`the workspace is ${w?.state ?? "gone"}${w?.error ? ` (${w.error})` : ""}; submit your work`);
+        if (w.state === "parked" && !await resumeWorkspace(this.db, this.workspaceId)) throw new Refused(`the workspace could not be resumed${w.error ? ` (${w.error})` : ""}; submit your work`);
+        if (Date.now() - from > READY_LIMIT_MS) throw new Error(`the workspace did not come back within ${Math.round(READY_LIMIT_MS / 60_000)} min (still ${w.state})`);
+        // Never past the limit: a workspace that sends no wake times out at READY_LIMIT_MS, not a fallback later.
+        await watch.wait(Math.min(wakeListening(this.db) ? READY_FALLBACK_MS : READY_POLL_MS, from + READY_LIMIT_MS + 1 - Date.now()));
+      }
+    } finally {
+      watch.off();
     }
-  }
-
-  private async touch(): Promise<void> {
-    const at = new Date().toISOString();
-    await patchWorkspaces(this.db, [{ id: this.workspaceId, set: { last_call_at: at, updated_at: at } }]);
   }
 
   /** One call row of this workspace. */
@@ -411,9 +429,11 @@ export class WorkspaceSession {
     const at = new Date();
     const started = this.startedAt.get(row) ?? at.toISOString();
     this.startedAt.set(row, started);
-    const changed = await markCalls(this.db, [{ id: row, where: ["queued", "running"], set: { state: "running", ...(n !== null ? { n } : {}), started_at: started, deadline_at: new Date(at.getTime() + timeoutMs + CALL_GRACE_MS + 2 * execs * EXEC_START.ms).toISOString() } }]);
-    if (!changed.has(row)) throw new Error("the call's deadline passed before its exec started, and it was already answered; it was not run");
-    await this.touch();
+    this.claimed.delete(row);
+    const changed = await writeToolCall(this.db, this.workspaceId, row, ["queued", "running"],
+      { state: "running", ...(n !== null ? { n } : {}), started_at: started, deadline_at: new Date(at.getTime() + timeoutMs + CALL_GRACE_MS + 2 * execs * EXEC_START.ms).toISOString() },
+      { touch: at.toISOString(), touchWhen: "moved" });
+    if (!changed) throw new Error("the call's deadline passed before its exec started, and it was already answered; it was not run");
   }
 
   /** Runs `ws <argv>` in the pod with the start deadline and its one retry (startedHelper); throws ExecStartError when neither try started. */
@@ -558,7 +578,10 @@ export class WorkspaceSession {
           await markCalls(this.db, [{ id: row, where: ["running"], set: { progress: null } }]);
           cmd.later = true;
           this.createLater(row, cmd, build, started.bound);
-          const later: Later = { cwd, command, limitSec, ...(a.stdin !== undefined && { stdin: true as const }) };
+          const later: Later = {
+            cwd, command, limitSec, ...(a.stdin !== undefined && { stdin: true as const }),
+            ...(started.at && { pod: started.at.pod, baseCommit: started.at.baseCommit, restoredAt: started.at.restoredAt }),
+          };
           if (background) return { text: JSON.stringify({ id: row }), acct: { bg: 1, limit: limitSec, later: 1 }, later };
           const q = this.queued(row, cmd, started.bound, waited?.since);
           return { ...q, acct: { ...q.acct, later: 1 }, later };
@@ -608,12 +631,13 @@ export class WorkspaceSession {
 
   /** A shell row a restarted job already ran: picks the command up in the pod instead of running it again. */
   private async reattach(a: Args, row: number, background: boolean): Promise<Out | null> {
+    if (this.claimed.has(row)) return null;
     const prior = await this.rowOf(row);
     if (prior?.state !== "running" || prior.n === null) return null;
     const n = Number(prior.n);
     const st = await this.exec(["status", String(n), "--since", NO_OUTPUT], { maxOut: SMALL_OUT, timeoutMs: 30_000 });
     // Run again only when the pod never saw the command and no build pod of it waits to run it; an unclear answer must not run it twice.
-    const waiting = st.header?.kind === "error" && st.header.code === "nocall" ? await buildPodOf(this.io(), n) : null;
+    const waiting = st.header?.kind === "error" && st.header.code === "nocall" ? (await buildPodOf(this.io(), n)) ?? remakeWait(this.io(), n) : null;
     if (st.header?.kind === "error" && st.header.code === "nocall" && !waiting) return null;
     if (st.header?.kind !== "status" && !waiting) return helperFailure(st, "the command's state in the workspace is unknown, so it was not run again");
     // A moved build pod's call keeps being copied back after the restart.
@@ -726,7 +750,11 @@ export class WorkspaceSession {
         await new Promise((r) => setTimeout(r, 1000));
         continue;
       }
-      if (!found || found.pod.status?.phase !== "Running" || Date.now() - firstRead > BUILD_CALL_START_MS) {
+      // An ended moved pod, or no pod, while the mover makes the on-node pod again is not the call's end: the call waits for that pod.
+      const remaking = found
+        ? (found.pod.status?.phase === "Succeeded" || found.pod.status?.phase === "Failed") && buildCallWait(io, cmd.n, found) !== null
+        : remakeWait(io, cmd.n) !== null;
+      if ((found?.pod.status?.phase !== "Running" && !remaking) || Date.now() - firstRead > BUILD_CALL_START_MS) {
         // The pod may have run the call between the status read and the pod read.
         const again = await this.exec(["status", n, "--since", NO_OUTPUT], { maxOut: SMALL_OUT, timeoutMs: 30_000 });
         if (again.header?.kind !== "error" || again.header.code !== "nocall") {
@@ -765,7 +793,9 @@ export class WorkspaceSession {
     if (later) return later.why;
     const found = await buildPodOf(this.io(), n).catch(() => null);
     const phase = found?.pod.status?.phase;
-    if (!found || phase === "Succeeded" || phase === "Failed") return null;
+    if (!found) return remakeWait(this.io(), n);
+    // An ended moved pod whose mover makes the on-node pod again is still a wait; any other ended pod is not.
+    if (phase === "Succeeded" || phase === "Failed") return buildCallWait(this.io(), n, found);
     return buildCallWait(this.io(), n, found) ?? "the build pod is starting the command";
   }
 
@@ -774,6 +804,7 @@ export class WorkspaceSession {
    * build pod's command whose pod is gone, which its helper marks ended without signalling).
    */
   private async killCall(c: Pick<Cmd, "n" | "build" | "later">): Promise<WsRaw> {
+    if (c.later) this.killing.add(c.n);
     const later = [...this.creating.values()].find((x) => x.n === c.n);
     if (later) {
       later.stopped = true;
@@ -802,7 +833,10 @@ export class WorkspaceSession {
   }
 
   /** Commands whose build pod the namespace's quota refused or that wait for an agent build slot, by row: the job goes on making the pod in the background. */
-  private readonly creating = new Map<number, { n: number; why: string; stopped: boolean; failed: string | null; done: Promise<void> }>();
+  private readonly creating = new Map<number, { n: number; why: string; stopped: boolean; failed: string | null; notRun: boolean; done: Promise<void> }>();
+
+  /** The calls of commands waiting for a build pod that a kill reached (killCall): a relaunch that was reading meanwhile does not make their pod. */
+  private readonly killing = new Set<number>();
 
   /**
    * Goes on making command `cmd`'s build pod, which the namespace's quota refused or which waits for a slot of the agent build
@@ -810,7 +844,7 @@ export class WorkspaceSession {
    * pod runs the command on its own, and the command's shell time counts from then.
    */
   private createLater(row: number, cmd: Cmd, build: BuildCommand, why: string): void {
-    const entry = { n: cmd.n, why, stopped: false, failed: null as string | null, done: Promise.resolve() };
+    const entry = { n: cmd.n, why, stopped: false, failed: null as string | null, notRun: false, done: Promise.resolve() };
     entry.done = (async () => {
       const r = await startBuildPod(this.io(), build, async (w) => { entry.why = w; }, Infinity, () => entry.stopped)
         .catch((e: unknown) => ({ text: `failed: ${cleanOutput(Buffer.from(e instanceof Error ? e.message : String(e))).slice(0, 300)}`, isError: true as const }));
@@ -826,18 +860,78 @@ export class WorkspaceSession {
 
   /**
    * Shell call `id` (call `n`), whose build pod an earlier job went on making (Later on its row) and which has no call files: a
-   * restart lost that wait. Makes its pod again, as createLater, unless a pod of it exists or the command was seen ending.
-   * Returns whether it now waits for its pod.
+   * restart lost that wait. Makes its pod again, as createLater, unless a pod of it exists, the command was seen ending, or
+   * the workspace left the tree it was queued for (a new pod, a new commit): then the command is not run, its slot or place
+   * goes back, its call is marked killed and shell_status says it never started (relaunchOnce). A command found not run so
+   * (its row keeps the reason) reads as not run again even when it was seen ending. Returns whether it now waits
+   * for its pod. Calls that come while one runs share it, so a command gets one loop that makes its pod, which a kill stops.
    */
-  private async relaunch(id: number, n: number): Promise<boolean> {
+  private relaunch(id: number, n: number): Promise<boolean> {
+    const pending = this.relaunching.get(id);
+    if (pending) return pending;
+    const p = this.relaunchOnce(id, n).finally(() => {
+      if (this.relaunching.get(id) === p) this.relaunching.delete(id);
+    });
+    this.relaunching.set(id, p);
+    return p;
+  }
+
+  /** The relaunch of each shell call under way, by row. */
+  private readonly relaunching = new Map<number, Promise<boolean>>();
+
+  /**
+   * relaunch, once. A command whose workspace left the tree it was queued for (a new pod, a new commit) is not run: the wait
+   * that would have ended it so was lost with the restart. Its slot or place goes back, its call is marked killed so no later
+   * job makes its pod, and shell_status reports why it never started, charging nothing.
+   */
+  private async relaunchOnce(id: number, n: number): Promise<boolean> {
     if (this.creating.has(id)) return true;
     const c = this.cmds.get(id);
-    if (!c?.later || c.endMs !== null) return false;
-    const later = laterOf((await this.rowOf(id))?.result ?? null);
-    if (!later || (await buildPodOf(this.io(), n).catch(() => undefined)) !== null) return false;
+    if (!c?.later) return false;
+    const row = await this.rowOf(id);
+    const later = laterOf(row?.result ?? null);
+    if (later?.notRun !== undefined) {
+      // Found not run by an earlier job: the row says so, also for a command a read already saw ending (load set its end
+      // from that read's row). The call is marked killed again when that failed, and the reason is told again.
+      await markKilled(this.io(), n).catch((e: unknown) => console.error(`workspace ${this.workspaceId} command ${n}: the call was not marked killed: ${(e as Error)?.message ?? e}`));
+      this.notRun(id, n, c, later.notRun);
+      return false;
+    }
+    if (c.endMs !== null) return false;
+    if (!later || (await buildPodOf(this.io(), n).catch(() => undefined)) !== null || remakeWait(this.io(), n) !== null) return false;
+    const changed = later.pod === undefined ? null : await buildTreeChange(this.io(), { pod: later.pod, baseCommit: later.baseCommit ?? null, restoredAt: later.restoredAt ?? null }).catch(() => undefined);
+    // An unread workspace: the next look tries again.
+    if (changed === undefined) return false;
+    // A kill that came while the reads ran has settled the command: no loop and no pod.
+    if (c.endMs !== null || this.killing.has(n) || this.creating.has(id)) return false;
+    if (changed !== null) {
+      await releaseAgentBuildSlot(this.db, this.workspaceId, n).catch((e: unknown) => console.error(`workspace ${this.workspaceId} command ${n}: the agent build slot was not given back (the launcher's pass does): ${(e as Error)?.message ?? e}`));
+      // The row keeps the reason, so an unmarked call (a failed exec) still reads as not run, here and after a restart.
+      await markKilled(this.io(), n).catch((e: unknown) => console.error(`workspace ${this.workspaceId} command ${n}: the call was not marked killed: ${(e as Error)?.message ?? e}`));
+      if (row) {
+        await markCalls(this.db, [{ id, set: { result: JSON.stringify({ ...JSON.parse(row.result ?? "{}"), later: { ...later, notRun: changed } }) } }])
+          .catch((e: unknown) => console.error(`workspace ${this.workspaceId} command ${n}: the not-run reason was not stored: ${(e as Error)?.message ?? e}`));
+      }
+      this.notRun(id, n, c, changed);
+      return false;
+    }
     c.build = true;
     this.createLater(id, c, { n, limitSec: later.limitSec, cwd: later.cwd, command: later.command, ...(later.stdin && { stdinKept: true as const }) }, "the build pod is being made again after a runner restart");
     return true;
+  }
+
+  /** Notes that command `c` (row `id`, call `n`) never ran, for `why`: it is charged nothing, and shell_status says why until the job ends. */
+  private notRun(id: number, n: number, c: Cmd, why: string): void {
+    c.endMs = 0;
+    this.creating.set(id, { n, why, stopped: false, failed: why, notRun: true, done: Promise.resolve() });
+  }
+
+  /** Why command `id`, whose call is marked killed, never ran: this job saw it (notRun), or its row says so. */
+  private async notRunReason(id: number): Promise<string | undefined> {
+    const entry = this.creating.get(id);
+    if (entry) return entry.notRun ? entry.failed ?? undefined : undefined;
+    if (!this.cmds.get(id)?.later) return undefined;
+    return laterOf((await this.rowOf(id).catch(() => undefined))?.result ?? null)?.notRun;
   }
 
   /**
@@ -908,15 +1002,28 @@ export class WorkspaceSession {
     let r = await this.exec(["status", String(n), "--wait", String(wait), "--since", String(this.seen.get(id) ?? 0)], { maxOut: RUN_OUT, timeoutMs });
     if (r.header?.kind === "error" && r.header.code === "nocall") await this.relaunch(id, n);
     // A background command whose build pod has not started it: the wait is its status, until wait_sec has passed.
+    let waitedForPod = false;
     for (let why: string | null; r.header?.kind === "error" && r.header.code === "nocall" && (why = await this.buildWaiting(n));) {
       const left = wait * 1000 - (Date.now() - from);
       if (left <= 0) return { text: `${why}; the command has not started`, acct: { ref: id, ms: 0, bytes: 0, ended: 0 } };
       await new Promise((res) => setTimeout(res, Math.min(2000, left)));
+      waitedForPod = true;
       r = await this.exec(["status", String(n), "--since", String(this.seen.get(id) ?? 0)], { maxOut: RUN_OUT, timeoutMs: 30_000 });
     }
-    const lost = r.header?.kind === "error" && r.header.code === "nocall" ? this.creating.get(id)?.failed : null;
+    // The build pod started the command during the wait: the rest of wait_sec waits for its end, as a read in the workspace
+    // pod does, so a command that ends within wait_sec comes back in one read with all its output and exit status.
+    const left = wait * 1000 - (Date.now() - from);
+    if (waitedForPod && r.header?.kind === "status" && r.header.state === "running" && left > 0) {
+      r = await this.exec(["status", String(n), "--wait", String(Math.min(300, Math.ceil(left / 1000))), "--since", String(this.seen.get(id) ?? 0)], { maxOut: RUN_OUT, timeoutMs: left + JOB_GRACE_MS });
+    }
+    // A command whose pod was never made: no call files, or the call marked killed when it was not run (relaunchOnce). With
+    // no call files, the not-run reason on its row also counts (an unmarked call this job holds no entry for).
+    const entry = this.creating.get(id);
+    const lost = r.header?.kind === "error" && r.header.code === "nocall" ? entry?.failed ?? await this.notRunReason(id)
+      : r.header?.kind === "status" && r.header.state === "killed" ? await this.notRunReason(id) : null;
     if (lost) {
-      this.creating.delete(id);
+      // A not-run reason stays for the next look; a failed create's is told once.
+      if (!entry?.notRun) this.creating.delete(id);
       const c = this.cmds.get(id);
       if (c) c.endMs = 0;
       return { text: `${lost} (the command never started)`, isError: true, acct: { ref: id, ms: 0, ended: 1 } };
@@ -927,7 +1034,8 @@ export class WorkspaceSession {
     // A command known to run in the workspace pod has no moved pod; one a restarted job rebuilt from its row may have.
     if (!ended && this.cmds.get(id)?.build !== false) await resumeMoved(this.io(), n);
     const c = this.cmds.get(id);
-    const ms = c && ended ? this.ended(c) : h.ms;
+    // Charged once, when first seen ending: a later read (one that reads a never-started call killed) charges the same.
+    const ms = c && ended ? c.endMs ?? this.ended(c) : h.ms;
     if (c && ended) await this.slotEnded(c);
     this.seen.set(id, h.bytes);
     const body = cleanOutput(cutMiddle(r.body, OUTPUT_CAP + 2048));
@@ -976,7 +1084,9 @@ export class WorkspaceSession {
     const ended = h.state !== "running";
     if (!ended && this.cmds.get(id)?.build !== false) await resumeMoved(this.io(), n);
     const c = this.cmds.get(id);
-    const ms = c && ended ? this.ended(c) : h.ms;
+    // A command that never ran is charged nothing, as shell_status charges it (and one charged already, as it was).
+    if (c && ended && c.endMs === null && await this.notRunReason(id) !== undefined) c.endMs = 0;
+    const ms = c && ended ? c.endMs ?? this.ended(c) : h.ms;
     if (c && ended) await this.slotEnded(c);
     return { text: statusLine(h), acct: { ref: id, ms, ended: ended ? 1 : 0 } };
   }
@@ -1149,7 +1259,7 @@ export class WorkspaceSession {
 
   /** Row `row`'s `ws` call number: the one it already has (a resumed job runs the row again), else a new one. */
   private async callNumber(row: number): Promise<number> {
-    const r = await this.rowOf(row);
+    const r = this.claimed.has(row) ? null : await this.rowOf(row);
     return r?.n != null ? Number(r.n) : await takeCallNumber(this.db, this.workspaceId);
   }
 
@@ -1245,11 +1355,16 @@ function laterOf(json: string | null): Later | null {
   try {
     const l = (JSON.parse(json ?? "null") as { later?: Partial<Later> } | null)?.later;
     if (typeof l?.command !== "string" || typeof l.cwd !== "string" || typeof l.limitSec !== "number") return null;
-    return { cwd: l.cwd, command: l.command, limitSec: l.limitSec, ...(l.stdin === true && { stdin: true as const }) };
+    const orNull = (v: unknown): v is string | null => v === null || typeof v === "string";
+    const tree = typeof l.pod === "string" && orNull(l.baseCommit) && orNull(l.restoredAt) ? { pod: l.pod, baseCommit: l.baseCommit, restoredAt: l.restoredAt } : {};
+    return { cwd: l.cwd, command: l.command, limitSec: l.limitSec, ...(l.stdin === true && { stdin: true as const }), ...tree, ...(typeof l.notRun === "string" && { notRun: l.notRun }) };
   } catch {
     return null;
   }
 }
+
+/** A row its claim just handed to the session (WorkspaceSession.call). */
+export type ClaimedRow = { runId: number | null; startedAt: string; workspaceState: string | null };
 
 function storedResult(json: string | null): WorkspaceToolResult | null {
   try {
