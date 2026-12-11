@@ -703,8 +703,11 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     const t = Date.now();
     const { stats } = await db.meter(() => serve(req, res));
     notePath(isMcpPath(pathname) ? "mcp" : "dashboard", stats, { units: 1 }, t);
+    const seconds = (Date.now() - t) / 1000;
     if (stats.statements > REQUEST_STATEMENTS_LOGGED) {
-      console.log(`${req.method} ${(req.url ?? "").split("?")[0]}: ${stats.statements} statements, ${stats.roundTrips} round trips, ${Math.round(stats.ms)} ms in the database`);
+      console.log(`${req.method} ${pathname}: ${stats.statements} statements, ${stats.roundTrips} round trips, ${Math.round(stats.ms)} ms in the database${seconds > SLOW_REQUEST_SECONDS ? `, ${seconds.toFixed(1)} s` : ""}`);
+    } else if (seconds > SLOW_REQUEST_SECONDS) {
+      console.log(`${req.method} ${pathname}: ${seconds.toFixed(1)} s, ${stats.statements} statements`);
     }
   }
 
@@ -1277,6 +1280,9 @@ const isMcpPath = (pathname: string): boolean => pathname === "/mcp" || pathname
 
 /** A request that runs more statements than this is logged with its counts. */
 const REQUEST_STATEMENTS_LOGGED = 100;
+
+/** A request that takes longer than this (wall time) is logged. */
+const SLOW_REQUEST_SECONDS = 10;
 
 export async function startServer(opts: AppOptions): Promise<{ server: Server; url: string; app: Awaited<ReturnType<typeof createApp>>; close(): Promise<void> }> {
   // With the default routes, semantic search and the connector's find_related_items share one index and its embedding gate.
