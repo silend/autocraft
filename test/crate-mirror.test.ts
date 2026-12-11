@@ -199,6 +199,22 @@ test("a fetch of a commit no branch or tag reaches gets it from upstream by id, 
   await assert.rejects(fetch("0123456789abcdef0123456789abcdef01234567", "2"), "a commit upstream lacks still fails");
 });
 
+test("a commit the mirror holds but no ref reaches is pinned again, so a protocol v0 client gets it", { skip: !hasTools }, async () => {
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_SSL_CAINFO: join(tlsDir, "ca.pem"), GIT_TERMINAL_PROMPT: "0", GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid" };
+  const upstream = join(upstreamGit, "storytold", "craft-libs.git");
+  const mirrored = join(dataDir, "git", "storytold", "craft-libs.git");
+  const id = execFileSync("git", ["-C", upstream, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "deleted branch"], { env, encoding: "utf8" }).trim();
+  execFileSync("git", ["-C", upstream, "update-ref", "refs/pull/26/head", id], { env });
+  // The mirror fetched the commit through a branch, which a later fetch --prune deleted: the object stays until gc.
+  execFileSync("git", ["-C", mirrored, "fetch", "--quiet", "origin", `+${id}:refs/heads/gone`], { env });
+  execFileSync("git", ["-C", mirrored, "update-ref", "-d", "refs/heads/gone"], { env });
+  assert.equal(execFileSync("git", ["-C", mirrored, "cat-file", "-t", id], { env, encoding: "utf8" }).trim(), "commit");
+  const client = join(root, "unreachable-client");
+  execFileSync("git", ["init", "--quiet", "--bare", client], { env });
+  await promisify(execFile)("git", ["-C", client, "-c", `http.curloptResolve=github.com:${mirror.port}:127.0.0.1`, "-c", "protocol.version=0", "fetch", "--quiet", `https://github.com:${mirror.port}/storytold/craft-libs`, id], { env });
+  assert.equal(execFileSync("git", ["-C", client, "cat-file", "-t", id], { env, encoding: "utf8" }).trim(), "commit");
+});
+
 test("an unreadable allowlist keeps the previous list and deletes no mirror", { skip: !hasTools }, async () => {
   const mirrorDir = join(dataDir, "git", "storytold", "craft-libs.git");
   assert.equal((await get("github.com", "/storytold/craft-libs/info/refs?service=git-upload-pack")).status, 200);

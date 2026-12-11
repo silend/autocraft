@@ -314,8 +314,15 @@ export class GitMirrors {
   async #fetchWanted(repo: string, ids: string[]): Promise<void> {
     if (!ids.length) return;
     const dir = this.#path(repo);
-    const check = await this.#run(["-C", dir, "cat-file", "--batch-check"], { input: Buffer.from(`${ids.join("\n")}\n`) });
-    const missing = check.stdout.toString().split("\n").map((l) => /^([0-9a-f]+) missing$/.exec(l)?.[1]).filter((id): id is string => !!id);
+    // A commit counts as held only when a ref reaches it: upload-pack refuses an unreachable one to a protocol v0 client, and
+    // objects outlive a deleted branch or pull request ref until gc. Ref tips (a clone wants all of them) need no walk.
+    const tips = new Set((await this.#run(["-C", dir, "for-each-ref", "--format=%(objectname)"])).stdout.toString().split("\n"));
+    const missing: string[] = [];
+    for (const id of ids) {
+      if (tips.has(id)) continue;
+      const r = await this.#run(["-C", dir, "for-each-ref", "--contains", id, "--count=1", "--format=%(refname)"]);
+      if (r.code !== 0 || !r.stdout.toString().trim()) missing.push(id);
+    }
     const now = Date.now();
     for (const [k, at] of this.#pinMissed) if (now - at >= PIN_MISS_MS) this.#pinMissed.delete(k);
     const todo = missing.filter((id) => now - (this.#pinMissed.get(`${repo} ${id}`) ?? -Infinity) >= PIN_MISS_MS).slice(0, MAX_PIN_FETCHES);
