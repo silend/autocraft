@@ -65,21 +65,37 @@ export const ghRepoExists: RepoExists = async (owner, name) => {
   return new Promise((resolve) => execFile("gh", ["api", `repos/${owner}/${name}`, "--jq", ".full_name"], { timeout: 30_000, ...(env ? { env } : {}) }, (err) => resolve(!err)));
 };
 
+/** Total time the GitHub checks of one track request may take. */
+const GITHUB_CHECKS_DEADLINE_MS = 20_000;
+
+/** `p`, or a RepoError once `until` (epoch ms) has passed; the timer is cleared when `p` settles. */
+function withinDeadline<T>(p: Promise<T>, until: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new RepoError("GitHub did not answer in time. Try again.")), Math.max(0, until - Date.now()));
+  });
+  p.catch(() => {});
+  return Promise.race([p, late]).finally(() => clearTimeout(timer));
+}
+
 /**
  * trackRepo for an operator's input: a repo of another owner than the home owner is tracked only when GitHub confirms it
  * and the home owner has no repo of that name (names are unique across owners).
  */
-export async function trackRepoChecked(db: Db, by: string, input: string, exists: RepoExists = ghRepoExists, mint?: (owner: string, repo: string) => Promise<string>): Promise<boolean> {
+export async function trackRepoChecked(db: Db, by: string, input: string, exists: RepoExists = ghRepoExists, mint?: (owner: string, repo: string) => Promise<string>, githubDeadlineMs = GITHUB_CHECKS_DEADLINE_MS): Promise<boolean> {
   const { owner: repoOwner, name, known } = await ownerAndName(db, input);
   const home = homeOwner();
+  // The GitHub calls before the write share one deadline, so the request answers before a proxy in front gives up.
+  const until = Date.now() + githubDeadlineMs;
+  const github = <T>(p: Promise<T>): Promise<T> => withinDeadline(p, until);
   if (!known && repoOwner.toLowerCase() !== home?.toLowerCase()) {
-    if (home && await exists(home, name)) throw new RepoError(`${home}/${name} exists; repo names are unique across owners.`);
-    if (!(await exists(repoOwner, name))) throw new RepoError(`${repoOwner}/${name} was not found or is not readable.`);
+    if (home && await github(exists(home, name))) throw new RepoError(`${home}/${name} exists; repo names are unique across owners.`);
+    if (!(await github(exists(repoOwner, name)))) throw new RepoError(`${repoOwner}/${name} was not found or is not readable.`);
   }
   if (!await ownerAllowed(db, repoOwner)) throw new RepoError(`${repoOwner} is not an allowed owner of the GitHub App.`);
   // Under the GitHub App identity a repo the installation does not cover could not be written to.
   if (await githubIdentity(db) === "app") {
-    const c = await appCoverage(repoOwner, name, mint);
+    const c = await github(appCoverage(repoOwner, name, mint));
     if (c.kind === "uncovered") throw new RepoError(`The GitHub App does not cover ${name}: ${c.why}`);
     if (c.kind === "unconfirmed") throw new RepoError(`GitHub could not confirm the GitHub App's installation for ${name}. Try again.`);
   }
