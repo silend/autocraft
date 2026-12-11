@@ -374,6 +374,11 @@ export type TaskResult = {
   accepted?: boolean;
   /** `pushed`: the parts the push fixed. */
   fixedParts?: number[];
+  /**
+   * `fix`, `do` a person asked for with instructions: the parts of the item those instructions leave out of the pull request, as
+   * the session read them (SessionReport.dropped). The reducer drops each one the instructions name by number (personDrops).
+   */
+  droppedParts?: number[];
   /** `pushed`: the session's report was lost after its push landed, so the push fixed no part for certain and its parts run again. */
   reportLost?: true;
   /** `implement`: the PR it opened. */
@@ -1035,4 +1040,4 @@ export type ReviewSteer = { from: string; to: string; at: number; calls: { id: n
 /** A car triage session's verdict (TaskResult.carTriage). */
 export type CarTriage = { verdict: "fix" | "flake" | "culprits" | "unclear"; culprits: number[]; why: string; ran: string | null };
 
-export type SessionReport = { outcome: Outcome; summary: string; reply?: string; findings?: Finding[]; followUps?: FollowUp[]; question?: TaskResult["question"]; recommendation?: TaskResult["recommendation"]; accepted?: boolean; notThePrs?: boolean; cannot?: CannotBlock; car?: unknown; description?: unknown };
+export type SessionReport = { outcome: Outcome; summary: string; reply?: string; findings?: Finding[]; followUps?: FollowUp[]; question?: TaskResult["question"]; recommendation?: TaskResult["recommendation"]; accepted?: boolean; notThePrs?: boolean; cannot?: CannotBlock; car?: unknown; description?: unknown; dropped?: unknown };
