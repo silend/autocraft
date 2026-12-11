@@ -182,7 +182,10 @@ async function agentPreview(db: Db, user: User, req: Request, ro: RequestOptions
       : t("A real send is refused, so nothing runs. It reads as, in this order: {commands} (read by: {reader}).", { commands: commandsText(commands), reader }),
     ...commands.map((c, i) => {
       const e = entryOfCommand(c);
-      return `${i + 1}. ${commandText(c)}: ${e ? stepsText(e, merging) : t("runs the open question's recommendation, as get_item shows it")}`;
+      const said = e ? stepsText(e, merging)
+        : c.word === "answer" ? t("runs the task that asked the open question again, with your words as its instructions in place of the recommendation")
+        : t("runs the open question's recommendation, as get_item shows it");
+      return `${i + 1}. ${commandText(c)}: ${said}`;
     }),
     ...(merging ? [t("The merge is approved: the work comes back only at a blocker.")] : []),
     ...p.items.map((x) => `${refOf(x.item)}: ${x.ok ? x.line : t("refused: {line}", { line: x.line })}`),
