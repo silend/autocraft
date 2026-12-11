@@ -74,7 +74,8 @@ function withinDeadline<T>(p: Promise<T>, until: number): Promise<T> {
   const late = new Promise<never>((_, reject) => {
     timer = setTimeout(() => reject(new RepoError("GitHub did not answer in time. Try again.")), Math.max(0, until - Date.now()));
   });
-  p.catch(() => {});
+  // A late answer after the deadline is dropped, so its rejection must not surface as unhandled.
+  void p.catch(() => {});
   return Promise.race([p, late]).finally(() => clearTimeout(timer));
 }
 
