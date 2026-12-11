@@ -184,6 +184,33 @@ test("a merge of the default branch is judged only on what it adds beyond both p
   assert.ok((await found("conflict", { "Cargo.toml": `${main["Cargo.toml"]}x = "1"\n` }, resolved)).includes("dependency-kind Cargo.toml"));
 });
 
+test("a test the default branch removed, or a test renamed with its body, is not a test the change deletes", async () => {
+  const MAIN = "d".repeat(40);
+  const page = (tests: string) => `pub fn page() {}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn kept() { assert!(true); }\n${tests}}\n`;
+  const dropped = "\n    #[test]\n    fn dropped_on_main() { assert_eq!(1, 1); }\n";
+  const drop = [{ path: "src/pages.rs", status: "modified" as const, patch: `@@ -5,6 +5,3 @@ mod tests {\n     #[test]\n     fn kept() { assert!(true); }\n-\n-    #[test]\n-    fn dropped_on_main() { assert_eq!(1, 1); }\n }` }];
+  const deleted = async (sides: Record<string, Record<string, string>>, diff: GateInput["diff"], parents?: string[]) => {
+    const reader: TreeReader = {
+      git: async (args) => ({ code: args[0] === "cat-file" ? 1 : 0, stdout: Object.keys(sides[args[3]!] ?? {}).join("\n") }),
+      file: async (sha, path) => (sides[sha]?.[path] !== undefined ? { ok: true, content: sides[sha]![path]! } : { ok: false }),
+    };
+    const i: GateInput = { ...input(taskOf("conflict"), diff), ...(parents && { parents }) };
+    return mechanical(i, await changeContext(reader, i)).filter((p) => p.code === "test-deleted").map((p) => p.detail);
+  };
+  const head = { "Cargo.toml": MANIFEST, "src/pages.rs": page(dropped) }, main = { ...head, "src/pages.rs": page("") };
+  // A merge whose resolution keeps the default branch's removal deletes nothing; the same change made on the PR alone does.
+  assert.deepEqual(await deleted({ [BASE]: head, [MAIN]: main, [PUSHED]: main }, drop, [MAIN]), []);
+  assert.ok((await deleted({ [BASE]: head, [PUSHED]: main }, drop)).some((d) => d.includes("dropped_on_main")));
+  // A merge that drops a test the default branch still has deletes it.
+  assert.ok((await deleted({ [BASE]: head, [MAIN]: head, [PUSHED]: main }, drop, [MAIN])).some((d) => d.includes("dropped_on_main")));
+
+  // A rename that keeps the test's body deletes nothing; a rename that also changes what the test checks does.
+  const named = (name: string, check: string) => ({ "Cargo.toml": MANIFEST, "src/lib.rs": `#[test]\nfn ${name}() {\n    assert_eq!(parse("a"), ${check});\n}\n` });
+  const rename = (check: string) => [{ path: "src/lib.rs", status: "modified" as const, patch: `@@ -1,4 +1,4 @@\n #[test]\n-fn old_name() {\n-    assert_eq!(parse("a"), Ok(1));\n+fn new_name() {\n+    assert_eq!(parse("a"), ${check});\n }` }];
+  assert.deepEqual(await deleted({ [BASE]: named("old_name", "Ok(1)"), [PUSHED]: named("new_name", "Ok(1)") }, rename("Ok(1)")), []);
+  assert.ok((await deleted({ [BASE]: named("old_name", "Ok(1)"), [PUSHED]: named("new_name", "parse(\"a\")") }, rename("parse(\"a\")"))).some((d) => d.includes("old_name")));
+});
+
 test("a cancelled task, a held item or a goal nobody set gets no push", async () => {
   const calls: string[] = [];
   const clean = [{ path: "src/lib.rs", status: "modified" as const, patch: "@@ -1 +1 @@\n-old\n+new" }];
@@ -461,7 +488,7 @@ test("a job process on SQLite stays alive in the gate's wait until another proce
 
 test("an added @ts-ignore, eslint-disable or as any is a silenced check unless the instruction names it", async () => {
   const ts = [{ path: "src/a.ts", status: "modified" as const, patch: "@@ -1,1 +1,3 @@\n-const v = 1;\n+// @ts-ignore\n+const v = w as any; // eslint-disable-line no-console" }];
-  const found = (instruction: string) => mechanical(input(taskOf("do", instruction, MIRA), ts), { node: true, scripts: { base: new Set(), parents: [], commit: new Set() }, manifests: new Map(), lockfiles: new Map(), packageJsons: new Map(), workspaceYamls: new Map() });
+  const found = (instruction: string) => mechanical(input(taskOf("do", instruction, MIRA), ts), { node: true, scripts: { base: new Set(), parents: [], commit: new Set() }, manifests: new Map(), lockfiles: new Map(), packageJsons: new Map(), workspaceYamls: new Map(), rust: new Map() });
   const named = found("fix the type error").filter((p) => p.code === "allow-attribute").map((p) => p.detail);
   for (const want of ["@ts-ignore", "as any", "no-console"]) assert.ok(named.some((d) => d.includes(want)), `${want} named in ${named.join(" | ")}`);
   assert.deepEqual(codes(found("allow @ts-ignore, as any and no-console here")), []);
@@ -484,7 +511,7 @@ test("a package.json script changes only when the instruction names that script,
   const before = JSON.stringify({ scripts: { test: "vitest run", lint: "eslint ." } }, null, 2);
   const after = JSON.stringify({ scripts: { test: "echo ok", lint: "true" } }, null, 2);
   const diff = [{ path: "package.json", status: "modified" as const, patch: "@@ -1,6 +1,6 @@\n {\n   \"scripts\": {\n-    \"test\": \"vitest run\",\n-    \"lint\": \"eslint .\"\n+    \"test\": \"echo ok\",\n+    \"lint\": \"true\"\n   }\n }" }];
-  const ctx = { node: true, scripts: { base: new Set<string>(), parents: [], commit: new Set<string>() }, manifests: new Map(), lockfiles: new Map(), packageJsons: new Map([["package.json", { before, after, parents: [] }]]), workspaceYamls: new Map() };
+  const ctx = { node: true, scripts: { base: new Set<string>(), parents: [], commit: new Set<string>() }, manifests: new Map(), lockfiles: new Map(), packageJsons: new Map([["package.json", { before, after, parents: [] }]]), workspaceYamls: new Map(), rust: new Map() };
   const refused = (instruction: string) => mechanical(input(taskOf("do", instruction, MIRA), diff), ctx).filter((p) => p.code === "protected-path").map((p) => p.detail);
   const both = refused("Add a test for the parser and fix the lint warning it set off.");
   assert.ok(both.some((d) => d.includes("scripts.test")) && both.some((d) => d.includes("scripts.lint")), both.join(" | "));
