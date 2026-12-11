@@ -1,4 +1,4 @@
-// CI and merge state of PR heads: one GraphQL query per chunk of PRs, stored in pr_checks.
+// CI and merge state of PR heads: one GraphQL query per chunk of PRs, sized by the repo's checks per head, stored in pr_checks.
 import { CHECKS_PER_QUERY, MERGE_CHECK_NAME } from "../item/contract.ts";
 import { emitChecks } from "../mirror-events.ts";
 import { ownerOf } from "../owners.ts";
@@ -15,6 +15,46 @@ import { listItems, loadChecks, saveChecks as saveCheckRows, SAVE_CHECKS_ROWS } 
 export { CHECKS_PER_QUERY };
 /** Check contexts read per PR head: a reading with this many may lack some. */
 const CONTEXTS_READ = 100;
+
+/**
+ * Check contexts one checks query should read at most. GitHub gives up on a query after about 10 s; a context costs about 3 ms,
+ * and each PR's merge state about 125 ms, so this many keeps a query of a repo with many checks per head near 5 s.
+ */
+const CONTEXTS_PER_QUERY = 1_000;
+const MIN_CHECKS_PER_QUERY = 5;
+/** Contexts per head assumed for a repo no read has measured yet: a repo with many checks per head is not asked for 40 PRs at once. */
+const UNMEASURED_CONTEXTS = 50;
+/** Per database (one in a server, one per test world), the contexts per head each repo's recent reads returned. */
+const contextsPerHead = new WeakMap<Db, Map<string, number>>();
+const measuredOf = (db: Db): Map<string, number> => {
+  let m = contextsPerHead.get(db);
+  if (!m) contextsPerHead.set(db, (m = new Map()));
+  return m;
+};
+
+/** PRs of `repo` per checks query: as many as keep a query near CONTEXTS_PER_QUERY contexts, between MIN_CHECKS_PER_QUERY and CHECKS_PER_QUERY. */
+export function checksPerQuery(db: Db, repo: string): number {
+  const per = measuredOf(db).get(repo) ?? UNMEASURED_CONTEXTS;
+  return Math.min(CHECKS_PER_QUERY, Math.max(MIN_CHECKS_PER_QUERY, Math.floor(CONTEXTS_PER_QUERY / Math.max(per, 1))));
+}
+
+/**
+ * Learns the contexts per head of `repo` from a read: the most any head carried. A read of fresh heads, whose checks have not all
+ * registered yet, lowers the figure by at most a quarter, so one such read does not send the next query back to the size that timed out.
+ */
+export function learnContexts(db: Db, repo: string, rows: readonly PrChecks[]): void {
+  if (!rows.length) return;
+  const most = Math.min(CONTEXTS_READ, Math.max(...rows.map((r) => r.checks.length)));
+  const m = measuredOf(db);
+  const before = m.get(repo);
+  m.set(repo, before === undefined ? most : Math.max(most, before - Math.ceil(before / 4)));
+}
+
+/** A checks query of `repo` that GitHub gave up on at least halves the repo's next queries, down to MIN_CHECKS_PER_QUERY PRs. */
+export function checksQueryTimedOut(db: Db, repo: string): void {
+  const m = measuredOf(db);
+  m.set(repo, Math.min(CONTEXTS_PER_QUERY / MIN_CHECKS_PER_QUERY, Math.max(UNMEASURED_CONTEXTS, 2 * (m.get(repo) ?? UNMEASURED_CONTEXTS))));
+}
 
 export type CheckState = "success" | "failure" | "pending" | "skipped";
 export type Overall = "success" | "failure" | "pending" | "none";
@@ -59,6 +99,32 @@ export function checksQuery(numbers: number[]): string {
   repository(owner: $owner, name: $name) {${prChecksFields(numbers)}
   }
 }`;
+}
+
+/** PR heads per heads query: four scalar fields each, so a car of any size takes one or two queries. */
+const HEADS_PER_QUERY = 100;
+
+export function headsQuery(numbers: number[]): string {
+  return `query($owner: String!, $name: String!) {
+  rateLimit { cost remaining resetAt }
+  repository(owner: $owner, name: $name) {${numbers.map((n) => `
+    pr${n}: pullRequest(number: ${n}) { number state isDraft headRefOid }`).join("")}
+  }
+}`;
+}
+
+export type PrHead = { number: number; state: string; is_draft: boolean; head_oid: string };
+
+/** The state, draft flag and head of PRs `numbers` of `repo`, without their checks; PRs GitHub returns as null are left out. Nothing is stored. */
+export async function readHeads(client: Querier, repo: string, numbers: readonly number[]): Promise<PrHead[]> {
+  const out: PrHead[] = [];
+  for (let i = 0; i < numbers.length; i += HEADS_PER_QUERY) {
+    const data = await client.query(headsQuery(numbers.slice(i, i + HEADS_PER_QUERY)), { owner: ownerOf(repo), name: repo });
+    for (const node of Object.values((data as { repository: Record<string, { number?: number; state: string; isDraft?: boolean; headRefOid: string } | null> }).repository ?? {})) {
+      if (node && typeof node.number === "number") out.push({ number: node.number, state: node.state, is_draft: !!node.isDraft, head_oid: node.headRefOid });
+    }
+  }
+  return out;
 }
 
 export type Ctx = { __typename?: string; name?: string; status?: string; conclusion?: string | null; context?: string; state?: string; checkSuite?: { workflowRun?: { databaseId?: number | null } | null } | null };
@@ -257,16 +323,22 @@ export async function refreshChecks(db: Db, client: Querier, repo: string, numbe
   const read = async (chunk: number[]): Promise<PrChecks[]> => {
     try {
       const data = await client.query(checksQuery(chunk), { owner: ownerOf(repo), name: repo });
-      return parseChecks(repo, (data as { repository: Record<string, PrNode | null> }).repository);
+      const rows = parseChecks(repo, (data as { repository: Record<string, PrNode | null> }).repository);
+      learnContexts(db, repo, rows);
+      return rows;
     } catch (e) {
-      if (!(e instanceof Transient) || chunk.length < 2 || isRateLimited(e)) throw e;
+      if (!(e instanceof Transient) || isRateLimited(e)) throw e;
+      checksQueryTimedOut(db, repo);
+      if (chunk.length < 2) throw e;
       log(`checks: ${repo}: ${e.message}; asking for ${chunk.length} PRs in halves`);
       const mid = Math.ceil(chunk.length / 2);
       return [...await read(chunk.slice(0, mid)), ...await read(chunk.slice(mid))];
     }
   };
-  for (let i = 0; i < list.length; i += CHECKS_PER_QUERY) {
-    const chunk = list.slice(i, i + CHECKS_PER_QUERY);
+  // Sized before each query: what the previous one read (or that it timed out) sizes the next.
+  for (let i = 0; i < list.length;) {
+    const chunk = list.slice(i, i + checksPerQuery(db, repo));
+    i += chunk.length;
     let rows: PrChecks[];
     try {
       rows = await read(chunk);

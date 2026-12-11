@@ -362,9 +362,9 @@ export function delayedAfter(wait: Wait): WaitBound {
   return WAIT_TABLE[wait.kind].delayedAfter;
 }
 
-/** PRs per checks query: 100 check contexts each keeps a query well under GitHub's node limit (src/github/pr-checks.ts). */
+/** The most PRs per checks query; a repo whose heads carry many checks gets fewer (checksPerQuery in src/github/pr-checks.ts). */
 export const CHECKS_PER_QUERY = 40;
-/** PRs the CI read takes per repo in one pass: two checks queries (src/item/ci-poll.ts). */
+/** PRs the CI read takes per repo in one pass: two checks queries of a repo with few checks per head (src/item/ci-poll.ts). */
 export const CI_READ_PER_REPO = 2 * CHECKS_PER_QUERY;
 
 /** The least time CI at a head may take to report a first check before AutoCraft restarts its runs (design 5.1). */

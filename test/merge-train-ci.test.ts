@@ -13,7 +13,7 @@ import { BatchGit } from "../src/merge/batch-git.ts";
 import { insertCiRun, loadCiRunsAt, updateCiRun } from "../src/data/build/index.ts";
 import { CI_CHECK_NAME } from "../src/autoci/index.ts";
 import { decideFailure, RERUN_START_GRACE_MS } from "../src/merge/train/failure.ts";
-import { githubCarCi, judgeTip, RERUN_REFUSED_MAX_MS, SILENT_NOTE, TIP_MISSING, type TipFacts } from "../src/merge/train/ci.ts";
+import { githubCarCi, judgeTip, MEMBER_LEFT, RERUN_REFUSED_MAX_MS, SILENT_NOTE, TIP_MISSING, type TipFacts } from "../src/merge/train/ci.ts";
 import { recordRuns, STALE_RUNS_NOTE } from "../src/merge/ci-approval.ts";
 import { ensureItemRow, writeItemRow } from "../src/data/item/index.ts";
 import { coreOn } from "./helpers/core.ts";
@@ -179,6 +179,28 @@ test("a car whose members GitHub cannot read does not start: the start fails, so
   assert.match(r.ok ? "" : r.error, /HTTP 504/, "the start says why");
   assert.deepEqual(gh, [], "nothing was pushed or opened");
   await assert.rejects(githubCarCi(db, { ...deps, exec: git, querier: failing("rate limited"), root }).start(car!), /rate limited/, "a rate limit counts no try");
+});
+
+test("a large car's start reads its members' heads in one or two light queries, without their checks", async () => {
+  const { db, deps } = await setup({});
+  const git: TrainDeps["exec"] = async (cmd, args, o) => (cmd === "git" ? exec(cmd, args, o) : { code: 1, stdout: "", stderr: "no GitHub in this test" });
+  const root = tmpdir("train-ci-heads");
+  const cache = new BatchGit(git, root, "app");
+  await cache.init();
+  const tip = (await exec("git", ["-C", cache.dir, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit-tree", "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "-m", "car"])).stdout.trim();
+  const members = Array.from({ length: 175 }, (_, i) => ({ number: i + 1, head: sha("5"), resolved: false }));
+  const [car] = await openBurst(db, [{ repo: "app", base: sha("0"), tip, below: null, root: sha("0"), members }], NOW, "t");
+  const reads: string[] = [];
+  // Every member is open at its car head but the last, which moved on: the start stops before anything reaches GitHub.
+  const querier = { query: async (q: string) => {
+    reads.push(q);
+    const nums = [...q.matchAll(/pullRequest\(number: (\d+)\)/g)].map((m) => Number(m[1]));
+    return { repository: Object.fromEntries(nums.map((n) => [`pr${n}`, { number: n, state: "OPEN", isDraft: false, headRefOid: n === 175 ? sha("6") : sha("5") }])) };
+  } } as unknown as Querier;
+  const r = await githubCarCi(db, { ...deps, exec: git, querier, root }).start(car!);
+  assert.deepEqual(r, { ok: false, error: MEMBER_LEFT }, "a member that moved on stops the start");
+  assert.ok(reads.length > 0 && reads.length <= 2, "one or two queries");
+  assert.ok(reads.every((q) => !/statusCheckRollup|checkSuites|mergeable/.test(q)), "no checks or merge state are asked for");
 });
 
 test("a failed tip has ended only when nothing on it still goes, waits for approval or is a required check that never reported", () => {
