@@ -661,6 +661,7 @@ function preMergeOf(row: ItemRow, head: string, tasks: readonly Task[], edges: r
  * it, which only a branch gone back leaves behind once the accepted head has moved on from there), and no full or final review that read code
  * was created after it (such a review judged the whole head since, so the `do`'s parts are judged there; a delta review reads only
  * the commits after the `do`, so it does not). `doHead` is its push.
+ * A fix-up that pushed nothing but claimed parts a check had found not made (`claimed`) owes a check of those parts at the head.
  */
 function fixCheckOf(row: ItemRow, tasks: readonly Task[], edges: readonly OwnEdge[]): ReviewFacts["fixCheck"] {
   const checked = fixesChecked(tasks);
@@ -670,9 +671,15 @@ function fixCheckOf(row: ItemRow, tasks: readonly Task[], edges: readonly OwnEdg
       && !tasks.some((r) => r.id > t.id && r.scope === "delta" && readCode(r) && !!r.trigger.from && r.trigger.from !== t.pushedHead && t.pushedHead !== null && reachedByOwn(edges, r.trigger.from, t.pushedHead))
       && !tasks.some((r) => r.id > t.id && readCode(r) && (r.scope === "full" || r.scope === "final"))
     : merging && row.parts.some((p) => p.state === "fixed" && p.fixedAt === t.pushedHead && !!t.trigger.parts?.includes(p.n));
-  const due = tasks.filter((t) => owesCheck(row, t) && t.outcome === "pushed" && t.pushedHead !== null && !checked.has(t.id) && holds(t))
+  // A fix that found made at its head, with no push, parts an earlier check had found not made: those parts are fixed at that head
+  // on its claim (src/item/reduce.ts), and the claim is checked like a push.
+  const claimed = (t: Task): number[] => (t.kind === "fix" && t.outcome === "nothing-to-do" && t.headAtStart !== null
+    ? row.parts.filter((p) => p.state === "fixed" && p.fixedAt === t.headAtStart && (p.checkFailed ?? 0) > 0 && !!t.trigger.parts?.includes(p.n)).map((p) => p.n)
+    : []);
+  const due = tasks.filter((t) => owesCheck(row, t) && !checked.has(t.id) && ((t.outcome === "pushed" && t.pushedHead !== null && holds(t)) || claimed(t).length > 0))
     .sort((a, b) => a.id - b.id)[0];
   if (!due) return undefined;
+  if (due.outcome === "nothing-to-do") return { fixTask: due.id, parts: claimed(due) };
   return { fixTask: due.id, parts: [...(due.trigger.parts ?? [])], ...(due.kind === "do" && due.pushedHead !== null && { doHead: due.pushedHead }) };
 }
 
