@@ -403,15 +403,15 @@ export type ChangeContext = {
   /** Each changed pnpm-workspace.yaml, read as `manifests` are. */
   workspaceYamls: Map<string, Manifest | "unreadable">;
   /**
-   * Each changed Rust or test file whole, at the base, at the commit and at each of the input's other parents (null: no such
-   * file there; "unreadable": the clone could not give it). Read only when the change's hunks lose a test (testLosses): the
-   * losses are judged on them (judgeTests).
+   * Each changed Rust or test file whole, at the base, at the commit, at each of the input's other parents and at the merge base
+   * of the base with each of them (null: no such file there; "unreadable": the clone could not give it, or no merge base could
+   * be found). Read only when the change's hunks lose a test (testLosses): the losses are judged on them (judgeTests).
    */
   rust: Map<string, FileSides>;
 };
 
 type Side = string | null | "unreadable";
-type FileSides = { base: Side; commit: Side; parents: Side[] };
+type FileSides = { base: Side; commit: Side; parents: Side[]; mergeBases: Side[] };
 
 type Manifest = { before: string | null; after: string | null; parents: (string | null | "unreadable")[] };
 
@@ -475,9 +475,19 @@ export async function changeContext(tree: TreeReader, input: GateInput, o: { nod
   };
   const rust = new Map<string, FileSides>();
   const l = testLosses(input.diff);
-  if (l.files.length || l.cfgs.length || l.tests.length || l.mods.length)
+  if (l.files.length || l.cfgs.length || l.tests.length || l.mods.length) {
+    // What a parent lacks is the parent's removal only where the merge base still had it: else the pull request added it.
+    const bases = await Promise.all(parents.map(async (q) => {
+      const r = await tree.git(["merge-base", input.base, q]);
+      const sha = r.stdout.trim();
+      return r.code === 0 && /^[0-9a-f]{40,64}$/.test(sha) ? sha : null;
+    }));
     for (const p of new Set(input.diff.flatMap((f) => [f.from, f.path]).filter((x): x is string => !!x && (RUST_FILE.test(x) || TEST_PATH.test(x)))))
-      rust.set(p, { base: await side(input.base, p), commit: await side(input.commit, p), parents: await Promise.all(parents.map((q) => side(q, p))) });
+      rust.set(p, {
+        base: await side(input.base, p), commit: await side(input.commit, p), parents: await Promise.all(parents.map((q) => side(q, p))),
+        mergeBases: await Promise.all(bases.map((b) => (b === null ? "unreadable" as const : side(b, p)))),
+      });
+  }
   return {
     node, scripts, manifests: await sidesOf(MANIFEST), lockfiles: node ? await sidesOf(PNPM_LOCK) : none, packageJsons: node ? await sidesOf(PACKAGE_JSON) : none,
     workspaceYamls: node ? await sidesOf(PNPM_WORKSPACE) : none, rust,
@@ -534,17 +544,23 @@ const normalized = (s: string): string => s.replace(/\s+/g, " ").trim();
 
 /**
  * Which of the hunks' test losses (testLosses) the change itself makes. A merge (the input's other parents) loses only what it
- * lacks against every parent: a test, test module, test file or test configuration the default branch already dropped or
- * changed the same way is the default branch's, not the change's, so the merge keeping that is no loss (and bringing it back
+ * lacks against every parent: a test, test module, test file or test configuration the default branch dropped or
+ * changed the same way since the merge base (not one the pull request added, which the default branch never had) is the default branch's, not the change's, so the merge keeping that is no loss (and bringing it back
  * would be a change outside the pull request's purpose). A rename is no loss either: a test that went while a new test with
  * the same signature and body came, or a test file whose content, or whose every test, is still there after the change.
  * Without the whole files (unreadable), every loss stands.
  */
 function judgeTests(input: GateInput, ctx: ChangeContext) {
   const parents = (input.parents ?? []).map((_, i) => wholeAt(ctx.rust, (s) => s.parents[i] ?? "unreadable"));
+  const forks = (input.parents ?? []).map((_, i) => wholeAt(ctx.rust, (s) => s.mergeBases[i] ?? "unreadable"));
   const base = wholeAt(ctx.rust, (s) => s.base), commit = wholeAt(ctx.rust, (s) => s.commit);
-  /** Lost only when lost against every other parent too; a parent that could not be read excuses nothing. */
-  const everyParent = (lostAgainst: (p: Whole, c: Whole) => boolean): boolean => commit === null || parents.every((p) => p === null || lostAgainst(p, commit));
+  /**
+   * A loss stands unless every other parent made it: it lacks what the merge base of the base and that parent had. A test the
+   * pull request added is not in the parent either, but nor was it in the merge base. A parent or merge base that could not be
+   * read excuses nothing.
+   */
+  const everyParent = (lostAgainst: (p: Whole, c: Whole, fork: Whole) => boolean): boolean =>
+    commit === null || parents.every((p, i) => p === null || forks[i] === null || lostAgainst(p, commit, forks[i]!));
   const n = (m: Map<string, number>, k: string): number => m.get(k) ?? 0;
   // The tests the change adds, each matched to at most one test it lost.
   const gained = base && commit ? [...commit.tests].filter(([name, k]) => k > n(base.tests, name)).map(([name]) => name) : [];
@@ -559,11 +575,12 @@ function judgeTests(input: GateInput, ctx: ChangeContext) {
   const cfgsOf = (w: Whole, path: string, target: string | null): string =>
     (w.cfgs.get(path) ?? []).filter((k) => target === null || k.endsWith(`@${target}`)).toSorted().join("\n");
   return {
-    test: (name: string): boolean => everyParent((p, c) => n(p.tests, name) > n(c.tests, name)) && !renamedTo(name),
-    mod: (name: string): boolean => everyParent((p, c) => n(p.mods, name) > n(c.mods, name)),
-    cfg: (c: { path: string; target: string | null }): boolean => everyParent((p, w) => cfgsOf(p, c.path, c.target) !== cfgsOf(w, c.path, c.target)),
+    test: (name: string): boolean => everyParent((p, c, f) => n(p.tests, name) > n(c.tests, name) || n(f.tests, name) <= n(p.tests, name)) && !renamedTo(name),
+    mod: (name: string): boolean => everyParent((p, c, f) => n(p.mods, name) > n(c.mods, name) || n(f.mods, name) <= n(p.mods, name)),
+    cfg: (c: { path: string; target: string | null }): boolean =>
+      everyParent((p, w, f) => cfgsOf(p, c.path, c.target) !== cfgsOf(w, c.path, c.target) || cfgsOf(f, c.path, c.target) === cfgsOf(p, c.path, c.target)),
     file: (path: string): boolean => {
-      if (!everyParent((p) => p.files.has(path))) return false;
+      if (!everyParent((p, _c, f) => p.files.has(path) || !f.files.has(path))) return false;
       const was = base?.files.get(path);
       if (was === undefined || !commit) return true;
       // Only a file that still runs its tests takes them over: another test path, or a file the base already had (a new file

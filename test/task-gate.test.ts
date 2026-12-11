@@ -185,13 +185,15 @@ test("a merge of the default branch is judged only on what it adds beyond both p
 });
 
 test("a test the default branch removed, or a test renamed with its body, is not a test the change deletes", async () => {
-  const MAIN = "d".repeat(40);
+  const MAIN = "d".repeat(40), FORK = "e".repeat(40);
   const page = (tests: string) => `pub fn page() {}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn kept() { assert!(true); }\n${tests}}\n`;
   const dropped = "\n    #[test]\n    fn dropped_on_main() { assert_eq!(1, 1); }\n";
   const drop = [{ path: "src/pages.rs", status: "modified" as const, patch: `@@ -5,6 +5,3 @@ mod tests {\n     #[test]\n     fn kept() { assert!(true); }\n-\n-    #[test]\n-    fn dropped_on_main() { assert_eq!(1, 1); }\n }` }];
   const deleted = async (sides: Record<string, Record<string, string>>, diff: GateInput["diff"], parents?: string[]) => {
     const reader: TreeReader = {
-      git: async (args) => ({ code: args[0] === "cat-file" ? 1 : 0, stdout: Object.keys(sides[args[3]!] ?? {}).join("\n") }),
+      // FORK is the merge base of the PR head and the default branch; a test without it has none that git could find.
+      git: async (args) => args[0] === "merge-base" ? (sides[FORK] ? { code: 0, stdout: `${FORK}\n` } : { code: 1, stdout: "" })
+        : { code: args[0] === "cat-file" ? 1 : 0, stdout: Object.keys(sides[args[3]!] ?? {}).join("\n") },
       file: async (sha, path) => (sides[sha]?.[path] !== undefined ? { ok: true, content: sides[sha]![path]! } : { ok: false }),
     };
     const i: GateInput = { ...input(taskOf("conflict"), diff), ...(parents && { parents }) };
@@ -199,10 +201,14 @@ test("a test the default branch removed, or a test renamed with its body, is not
   };
   const head = { "Cargo.toml": MANIFEST, "src/pages.rs": page(dropped) }, main = { ...head, "src/pages.rs": page("") };
   // A merge whose resolution keeps the default branch's removal deletes nothing; the same change made on the PR alone does.
-  assert.deepEqual(await deleted({ [BASE]: head, [MAIN]: main, [PUSHED]: main }, drop, [MAIN]), []);
+  assert.deepEqual(await deleted({ [BASE]: head, [MAIN]: main, [FORK]: head, [PUSHED]: main }, drop, [MAIN]), []);
   assert.ok((await deleted({ [BASE]: head, [PUSHED]: main }, drop)).some((d) => d.includes("dropped_on_main")));
   // A merge that drops a test the default branch still has deletes it.
-  assert.ok((await deleted({ [BASE]: head, [MAIN]: head, [PUSHED]: main }, drop, [MAIN])).some((d) => d.includes("dropped_on_main")));
+  assert.ok((await deleted({ [BASE]: head, [MAIN]: head, [FORK]: head, [PUSHED]: main }, drop, [MAIN])).some((d) => d.includes("dropped_on_main")));
+  // A test the PR added, which the default branch never had, is not the default branch's removal: dropping it deletes it. So does
+  // a merge whose merge base git could not give.
+  assert.ok((await deleted({ [BASE]: head, [MAIN]: main, [FORK]: main, [PUSHED]: main }, drop, [MAIN])).some((d) => d.includes("dropped_on_main")));
+  assert.ok((await deleted({ [BASE]: head, [MAIN]: main, [PUSHED]: main }, drop, [MAIN])).some((d) => d.includes("dropped_on_main")));
 
   // A rename that keeps the test's body deletes nothing; a rename that also changes what the test checks does.
   const named = (name: string, check: string) => ({ "Cargo.toml": MANIFEST, "src/lib.rs": `#[test]\nfn ${name}() {\n    assert_eq!(parse("a"), ${check});\n}\n` });
