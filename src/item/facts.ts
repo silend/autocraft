@@ -673,7 +673,7 @@ function fixCheckOf(row: ItemRow, tasks: readonly Task[], edges: readonly OwnEdg
     : merging && row.parts.some((p) => p.state === "fixed" && p.fixedAt === t.pushedHead && !!t.trigger.parts?.includes(p.n));
   // A fix that found made at its head, with no push, parts an earlier check had found not made: those parts are fixed at that head
   // on its claim (src/item/reduce.ts), and the claim is checked like a push.
-  const claimed = (t: Task): number[] => (merging && t.kind === "fix" && t.outcome === "nothing-to-do" && t.headAtStart !== null
+  const claimed = (t: Task): number[] => (t.kind === "fix" && t.outcome === "nothing-to-do" && t.headAtStart !== null
     ? row.parts.filter((p) => p.state === "fixed" && p.fixedAt === t.headAtStart && (p.checkFailed ?? 0) > 0 && !!t.trigger.parts?.includes(p.n)).map((p) => p.n)
     : []);
   const due = tasks.filter((t) => owesCheck(row, t) && !checked.has(t.id) && ((t.outcome === "pushed" && t.pushedHead !== null && holds(t)) || claimed(t).length > 0))
