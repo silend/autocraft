@@ -140,16 +140,20 @@ jobs:
           done
           moved=
           promotion_failed() {
-            echo "::error::$1. The standalone tag already points at $digest in: ${moved:-no registry}. Run this job again to promote the rest."
-            printf 'Standalone promotion of `%s` stopped: %s. The standalone tag already moved in: %s.\n' "$digest" "$1" "${moved:-no registry}" >> "$GITHUB_STEP_SUMMARY"
+            local unconfirmed=${2:-none}
+            echo "::error::$1. The standalone tag is confirmed at $digest in: ${moved:-no registry}. Updated but unconfirmed: $unconfirmed. Later registries were not changed. Run this job again to promote the rest."
+            printf 'Standalone promotion of `%s` stopped: %s. The standalone tag is confirmed in: %s. Updated but unconfirmed: %s. Later registries were not changed.\n' "$digest" "$1" "${moved:-no registry}" "$unconfirmed" >> "$GITHUB_STEP_SUMMARY"
             exit 1
           }
           for repo in "$DOCKERHUB_REPO" "$GHCR_REPO"; do
             if ! docker buildx imagetools create --tag "$repo:standalone" "$repo@$digest"; then
               promotion_failed "Moving $repo:standalone failed"
             fi
-            if ! promoted=$(docker buildx imagetools inspect --format '{{printf "%s" .Manifest.Digest}}' "$repo:standalone") || [[ "$promoted" != "$digest" ]]; then
-              promotion_failed "$repo:standalone does not read back as $digest"
+            if ! promoted=$(docker buildx imagetools inspect --format '{{printf "%s" .Manifest.Digest}}' "$repo:standalone"); then
+              promotion_failed "$repo:standalone was updated but its digest could not be read back" "$repo"
+            fi
+            if [[ "$promoted" != "$digest" ]]; then
+              promotion_failed "$repo:standalone was updated but reads back as $promoted, not $digest" "$repo"
             fi
             moved="${moved:+$moved, }$repo"
           done
