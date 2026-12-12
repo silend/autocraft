@@ -209,12 +209,12 @@ export function answeredInstruction(given: string | null, login: string, words: 
 const withLine = (given: string | null, line: string): string => (given?.trim() ? `${given.trim()}\n\n${line}` : line);
 
 /**
- * What a task run again keeps of the asking task's trigger: the work it names, not who asked, how it was routed or the update it
- * waited on. An update's conflict keeps its key: it is the same update, and the work asked for after it waits on this run's merge
+ * What a task run again keeps of the asking task's trigger: the work it names, not who asked, how it was routed, the update it
+ * waited on or the answers it carried (withAnswers adds the item's current ones). An update's conflict keeps its key: it is the same update, and the work asked for after it waits on this run's merge
  * (facts.ts updateHeld).
  */
 function againTrigger(trigger: TaskTrigger): TaskTrigger {
-  const { said: _said, replyTo: _replyTo, questionId: _q, asked: _asked, chose: _chose, afterUpdate: _after, routeAs: _route, ...kept } = trigger;
+  const { said: _said, replyTo: _replyTo, questionId: _q, asked: _asked, chose: _chose, afterUpdate: _after, routeAs: _route, answers: _answers, ...kept } = trigger;
   return kept;
 }
 

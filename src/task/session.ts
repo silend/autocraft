@@ -417,7 +417,9 @@ export function scopeOf(kind: KindModule, task: Task): string {
 export function answersText(task: Pick<Task, "trigger">): string | null {
   const answers = (task.trigger.answers ?? []).filter((a) => a.words.trim());
   if (!answers.length) return null;
-  return answers.map((a) => `An earlier answer by ${a.login} on this item (trusted; it still holds for this task):\n${a.words.trim()}`).join("\n\n");
+  // Context, not work still to do: the work an answer asked for may be done already, and this task does it again only when the
+  // instruction above asks for it or the branch does not hold it.
+  return answers.map((a) => `An earlier answer by ${a.login} on this item (trusted context, not a task: it asked for no work beyond this task's instruction, and work it asked for that the branch already holds is not done again; where it allows something, such as a test's deletion, it still does):\n${a.words.trim()}`).join("\n\n");
 }
 
 /** How a chosen option's words are marked wherever a session or a check sees them. */

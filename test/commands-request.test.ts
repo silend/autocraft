@@ -484,6 +484,21 @@ test("an answer in words to a failed-twice question runs the failed task again w
   assert.equal(out.row.triesSince, later, "the answer starts a fresh count, so the run again is no third try");
 });
 
+test("a task run again with an answer does not keep the answers its earlier run carried", async () => {
+  const mira = { login: "mira", at: AT, via: "github" as const };
+  const asker: Task = {
+    id: 42, item: ITEM, kind: "conflict", scope: null, pushes: true, instruction: null, trigger: { answers: [{ login: "mira", words: "Remove the test old_layout." }] },
+    requestedBy: mira, headAtStart: "h1", state: "done", outcome: "failed", result: null, pushedHead: null, tries: 2, infraFailures: 0, notBefore: null, sessionId: null, createdAt: AT, endedAt: AT,
+  };
+  const ask = failedTwiceAsk(asker, asker.id, "the gate refused the change twice");
+  const question: Question = { id: 23, item: ITEM, ...ask, options: ask.options ?? [], taskId: asker.id, askedAt: AT, inbox: ["mira"], state: "open" };
+  const facts = factsOf(rowOf({ goal: "merge", state: "asking" }), question, asker);
+  const out = applyIntent(facts.row, { item: ITEM, at: AT, kind: "answer", by: mira, questionId: 23, text: "answer: Keep both.", commands: [{ word: "answer", instructions: "Keep both." }] }, { facts });
+  const run = [...out.tasks, ...out.row.requests][0];
+  assert.equal(run?.kind, "conflict");
+  assert.equal(run.trigger.answers, undefined, "what the item keeps now is added when the task is made, not the old task's copy");
+});
+
 test("a command naming an item the mirror lacks reads it and runs", async () => {
   const w = world(rowOf(), null);
   let read = false;
