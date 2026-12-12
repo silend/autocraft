@@ -81,12 +81,12 @@ test("the harness login: sign in first, then take over the login of the platform
 });
 
 test("the dashboard login runs only with a URL given to setup, quoted for the shell", () => {
-  assert.equal(steps({ loggedIn: false, server: "https://artcraft.build" })[0]!.cmd, "autocraft login https://artcraft.build");
+  assert.equal(steps({ loggedIn: false, server: "https://artcraft.build" })[0]!.cmd, "autocraft login https://artcraft.build --runner");
   assert.equal(steps({ loggedIn: false })[0]!.cmd, undefined);
-  assert.equal(steps({ loggedIn: false, server: "https://x.example/a b" })[0]!.cmd, "autocraft login 'https://x.example/a b'");
+  assert.equal(steps({ loggedIn: false, server: "https://x.example/a b" })[0]!.cmd, "autocraft login 'https://x.example/a b' --runner");
   // Logged in to another dashboard than the one setup was given: offered, and the step says what it replaces.
   const other = steps({ loggedIn: false, loggedInTo: "https://a.example", server: "https://b.example" })[0]!;
-  assert.equal(other.cmd, "autocraft login https://b.example");
+  assert.equal(other.cmd, "autocraft login https://b.example --runner");
   assert.match(other.problem, /logged in to https:\/\/a\.example, not to https:\/\/b\.example/);
   assert.match(other.fix, /replaces the login to https:\/\/a\.example/);
 });

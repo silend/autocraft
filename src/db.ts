@@ -811,6 +811,11 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   // the run's own progress is what it added (src/runner/retry-on.ts progressThisRun). NULL: its first run.
   ["jobs", "items_before", "INTEGER"],
   ["jobs", "acted_before", "INTEGER"],
+  // A device login made for a Task Runner (LoginStart.runner: `autocraft setup`, `login --runner`); 0: a CLI login.
+  ["runner_logins", "want_runner", "INTEGER NOT NULL DEFAULT 0"],
+  // A runner credential approved from a Task Runner's login (or a restricted one). With a status report it counts as a Task Runner
+  // (taskRunnerOf in src/data/runners/helpers.ts); without either it is a CLI login.
+  ["mcp_tokens", "task_runner", "INTEGER NOT NULL DEFAULT 0"],
 ];
 
 const STATE_INDEXES = [

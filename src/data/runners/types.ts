@@ -161,6 +161,8 @@ export type HelperInfo = {
   busy: number | null; lastError: { text: string; at: string } | null;
   /** The runner's Max calls at once. */
   maxCalls: number;
+  /** A Task Runner (taskRunnerOf); false: a CLI login. */
+  taskRunner: boolean;
 };
 
 export type ClaimCaller = { tokenId: number; login: string; role: Role; claimId?: string };
