@@ -674,10 +674,14 @@ const fileName = (p: string): string => p.split("/").pop() ?? p;
 export function mechanical(input: GateInput, ctx: ChangeContext): GateProblem[] {
   const out: GateProblem[] = [];
   const add = (code: GateProblemCode, detail: string, at: { path?: string; line?: number } = {}) => out.push(problem("mechanical", code, detail, at));
-  const asks = asked(input.task.instruction);
+  // The answers people gave earlier on the item that the task carries (TaskTrigger.answers) are a person's words, read as the
+  // task's own instruction is, sentence by sentence and name by name.
+  const answered = (input.task.trigger.answers ?? []).map((a) => a.words.trim()).filter(Boolean);
+  const asks = asked([input.task.instruction ?? "", ...answered].filter(Boolean).join("\n\n"));
   // A trust path changes only at a person's word: an instruction AutoCraft wrote from a review may quote the PR's own text.
   const person = input.task.requestedBy !== null && input.task.requestedBy.login !== AUTO_RULE;
-  const pathAsked = (p: string): boolean => person && asks.path(p);
+  const answeredAsks = asked(answered.join("\n\n"));
+  const pathAsked = (p: string): boolean => (person && asks.path(p)) || answeredAsks.path(p);
   const { base: scriptsBase, parents: scriptsParents, commit: scriptsCommit } = ctx.scripts;
   const parents = input.parents ?? [];
   const sides: [string, BuildScripts][] = [[input.base, scriptsBase], ...parents.map((p, i): [string, BuildScripts] => [p, scriptsParents[i] ?? null]), [input.commit, scriptsCommit]];

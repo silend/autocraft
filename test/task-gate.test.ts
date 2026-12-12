@@ -25,9 +25,10 @@ import { FORK_WORKFLOWS_REASON } from "../src/github/push-error.ts";
 import { reloadRepoOwners } from "../src/repos.ts";
 import type { TreeReader } from "../src/task/protected.ts";
 import type { GateInput, Task, TaskKind } from "../src/task/contract.ts";
-import type { By, ItemRow, Question } from "../src/item/contract.ts";
+import type { By, Facts, ItemRow, Question } from "../src/item/contract.ts";
 import type { SessionReport } from "../src/task/contract.ts";
-import { applyCommands } from "../src/commands/apply.ts";
+import { applyCommands, withAnswers } from "../src/commands/apply.ts";
+import { applyIntent } from "../src/item/reduce.ts";
 import { fixKind } from "../src/task/kinds/fix.ts";
 
 const BASE = "a".repeat(40), MOVED = "b".repeat(40), PUSHED = "c".repeat(40);
@@ -574,6 +575,25 @@ test("a yes to a task question's recommended option is the maintainer's choice, 
   // The maintainer's own words asking for it pass the same check.
   const own = await answered([{ word: "answer", instructions: "Delete tests/roundtrip.rs; the new parser test replaces it." }]);
   assert.ok(!own.codes.includes("test-deleted tests/roundtrip.rs"), own.codes.join(", "));
+});
+
+test("a person's answer in words holds for the item's later tasks until someone else pushes", async () => {
+  const item = { repo: "app", number: 7 };
+  const question: Question = { id: 9, item, kind: "decision", text: "Keep tests/roundtrip.rs?", recommendation: [], options: [], cause: { kind: "decision", head: BASE, taskId: null }, taskId: null, askedAt: AT, inbox: ["mira"], state: "open" };
+  const row = { item, kind: "pr", state: "asking", goal: "merge", fullReview: false, started: MIRA, approved: MIRA, acceptedHead: BASE, seenHead: null, weight: 5, parts: [],
+    authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, triesSince: null, wait: null, parked: null, prNumber: null, redMain: null, ignored: [],
+    carry: null, afterReview: null, version: 1, updatedAt: AT } as unknown as ItemRow;
+  const answered = applyCommands(row, [{ word: "answer", instructions: "Delete tests/roundtrip.rs; the new parser test replaces it." }], MIRA, { question, head: BASE, seenHead: null, live: { pushing: null, readOnly: [] } }).row;
+  // A later conflict fix with no instruction of its own, as a yes to a recommended update starts it.
+  const later = (r: ItemRow) => {
+    const spec = withAnswers({ item, kind: "conflict", scope: null, pushes: true, instruction: null, trigger: {}, requestedBy: MIRA, headAtStart: BASE }, r);
+    const i = input({ ...taskOf("conflict", spec.instruction, spec.requestedBy), trigger: spec.trigger }, [ROUNDTRIP]);
+    return changeContext(tree({}), i).then((ctx) => codes(mechanical(i, ctx)));
+  };
+  assert.ok(!(await later(answered)).includes("test-deleted tests/roundtrip.rs"), "the answer named the test file: the deletion passes");
+  const facts = { item, kind: "pr", row: answered, question: null, live: { pushing: null, readOnly: [] }, github: { head: MOVED, author: "dev" } } as unknown as Facts;
+  const pushed = applyIntent(answered, { item, at: AT, kind: "head-moved", head: MOVED, own: false, pusher: "dev" }, { facts }).row;
+  assert.ok((await later(pushed)).includes("test-deleted tests/roundtrip.rs"), "after the author's push the answer no longer holds");
 });
 
 test("a person's pushing task pushes beside an open question; AutoCraft's own waits for the answer", async () => {

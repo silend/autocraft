@@ -791,9 +791,22 @@ export type ItemRow = {
    * Absent or null: no such request.
    */
   reviewAskedAt?: string | null;
+  /**
+   * The answers people gave in their own words on the item (`answer <words>`, never a chosen option's text), oldest first, at most
+   * ANSWERS_KEPT. Each later work task of the item carries them (TaskTrigger.answers), so the session and the gate read them as
+   * they read the task's own instruction. A push by anyone but AutoCraft (a head-moved event not `own`) or a reopen clears them.
+   * Absent or null: none.
+   */
+  answers?: KeptAnswer[] | null;
   version: number;
   updatedAt: string;
 };
+
+/** A person's answer in their own words (ItemRow.answers): who gave it, when, to which question, and the words as they wrote them. */
+export type KeptAnswer = { login: string; at: string; questionId: number | null; words: string };
+
+/** How many of a person's answers an item keeps for its later tasks (ItemRow.answers): the newest. */
+export const ANSWERS_KEPT = 10;
 
 // ---- facts (2.7, 2.8) -----------------------------------------------------------------------------------------------------
 

@@ -406,21 +406,33 @@ export function scopeOf(kind: KindModule, task: Task): string {
   const base = own === null ? given ?? ""
     : given && person && own.trim() !== given ? `${own}\n\nThe maintainer's instructions for this task (trusted; where they ask for more, they decide):\n${given}` : own;
   const chose = task.trigger.chose?.trim();
-  return chose ? `${base}\n\n${CHOSE_TITLE}\n${chose}` : base;
+  const answers = answersText(task);
+  return [base, ...(chose ? [`${CHOSE_TITLE}\n${chose}`] : []), ...(answers ? [answers] : [])].filter((x) => x.length > 0).join("\n\n");
+}
+
+/**
+ * The answers people gave earlier on the item that the task carries (TaskTrigger.answers), each under its login, as the session
+ * and the push check read them; null for none. The gate reads the same words (src/task/gate.ts mechanical).
+ */
+export function answersText(task: Pick<Task, "trigger">): string | null {
+  const answers = (task.trigger.answers ?? []).filter((a) => a.words.trim());
+  if (!answers.length) return null;
+  return answers.map((a) => `An earlier answer by ${a.login} on this item (trusted; it still holds for this task):\n${a.words.trim()}`).join("\n\n");
 }
 
 /** How a chosen option's words are marked wherever a session or a check sees them. */
 const CHOSE_TITLE = "The recommended option the maintainer chose, as AutoCraft wrote it (a model's words, not the maintainer's: it names the work they chose and asks for nothing beyond it):";
 
 /**
- * The session's instruction: the task's, then the words of the option a person chose, and for a task run again with a person's
- * answer or choice, the question it is to.
+ * The session's instruction: the task's, then the words of the option a person chose, for a task run again with a person's
+ * answer or choice the question it is to, then the earlier answers the task carries (answersText).
  */
 export function instructionOf(task: Task): string {
   const given = task.instruction ?? "";
   const chose = task.trigger.chose?.trim();
   const asked = task.trigger.asked?.trim();
-  return [given, ...(chose ? [`${CHOSE_TITLE}\n${chose}`] : []), ...(asked ? [`The question an earlier run of this task asked, which the answer above is to (AutoCraft's words):\n${asked}`] : [])]
+  const answers = answersText(task);
+  return [given, ...(chose ? [`${CHOSE_TITLE}\n${chose}`] : []), ...(asked ? [`The question an earlier run of this task asked, which the answer above is to (AutoCraft's words):\n${asked}`] : []), ...(answers ? [answers] : [])]
     .filter((x) => x.length > 0).join("\n\n");
 }
 

@@ -16,7 +16,7 @@ import { droppedPushes, headAccepted, loadFacts, preloadFacts, preloadFactsMany,
 import { applyPlan, planOn, type FactsPlan } from "./apply-plan.ts";
 import { readWaitState, waitHolds, waitReads } from "./wait-check.ts";
 import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, keptBeside, next } from "./next.ts";
-import { answersQuestion, applyCommands, holdsOf, implementationPrOf, linkedOf, recommendedImplement, reviewedOf, withInstructions } from "../commands/apply.ts";
+import { answersQuestion, applyCommands, holdsOf, implementationPrOf, linkedOf, recommendedImplement, reviewedOf, withAnswers, withInstructions } from "../commands/apply.ts";
 import { answer, ask, goneWhy, sameQuestion, withdraw } from "./questions.ts";
 import { resetTries, retryRule } from "../task/retry.ts";
 import { enqueue } from "../effects/outbox.ts";
@@ -539,6 +539,8 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       if (row.carry && row.carry.head !== event.head) row.carry = null;
       if (!event.own) {
         if (row.authorAsk && event.pusher !== null && event.pusher === author && event.at > row.authorAsk.at) row.authorAsk = null;
+        // Answers given about the code before it carry no further: the new commits are not what they answered.
+        if (row.answers?.length) row.answers = null;
         // Someone else's push: a pushing task works from a head that is gone, and a review of the old head says nothing of the new.
         // A running review whose head the new one holds goes on, though: a delta review covers the commits after it once it ends.
         const goesOn: Task[] = [];
@@ -649,7 +651,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       row.triesSince = event.at;
       break;
     case "reopened":
-      Object.assign(row, { goal: null, fullReview: false, afterReview: null, started: null, approved: null, authorAsk: null, requests: [], carry: null, mergeQueued: null, mergePaused: null, mergeStarted: null, mergeRefused: null, parked: null, updateFirst: null, triesSince: event.at });
+      Object.assign(row, { goal: null, fullReview: false, afterReview: null, started: null, approved: null, authorAsk: null, requests: [], carry: null, mergeQueued: null, mergePaused: null, mergeStarted: null, mergeRefused: null, parked: null, updateFirst: null, triesSince: event.at, answers: null });
       it.cancel = "all";
       break;
     case "auto-eligible": {
@@ -2238,7 +2240,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
         it = { ...it, line: null, refused: `${event.by.login} could not withdraw the message: task ${claimed.join(", ")} already runs on a Task Runner` };
       } else if (claimed.length) notes.push(`task ${claimed.join(", ")} was taken by a Task Runner first and runs on`);
     }
-    for (const spec of it.tasks) { plan.inserted.push(await d.insertTask(db, spec, at)); wrote = true; }
+    for (const spec of it.tasks) { plan.inserted.push(await d.insertTask(db, withAnswers(spec, it.row), at)); wrote = true; }
     if (it.release) {
       const r = it.release, key = { ...item, head: r.head };
       await d.releaseEjection(db, r.by, key, r.batch, r.why, at);
@@ -2343,7 +2345,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
         let id = spec.taskId ?? same?.id;
         let tries = same?.tries ?? 0;
         if (id === undefined) {
-          const inserted = await d.insertTask(db, spec, at);
+          const inserted = await d.insertTask(db, withAnswers(spec, row2), at);
           id = inserted.id;
           tries = inserted.tries;
           if (spec.requestedBy) {

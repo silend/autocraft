@@ -816,6 +816,8 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   // A runner credential approved from a Task Runner's login (or a restricted one). With a status report it counts as a Task Runner
   // (taskRunnerOf in src/data/runners/helpers.ts); without either it is a CLI login.
   ["mcp_tokens", "task_runner", "INTEGER NOT NULL DEFAULT 0"],
+  // JSON KeptAnswer[]: people's answers in their own words that the item's later work tasks carry (src/item/contract.ts ItemRow.answers).
+  ["item_state", "answers", "TEXT"],
 ];
 
 const STATE_INDEXES = [

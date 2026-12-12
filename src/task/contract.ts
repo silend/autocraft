@@ -136,6 +136,12 @@ export type TaskTrigger = {
    * them as the person's.
    */
   chose?: string;
+  /**
+   * The answers people gave in their own words on the item before this task was made and since the last push by anyone but
+   * AutoCraft (ItemRow.answers), without the one the instruction already holds. The session sees them beside the instruction,
+   * and the gate reads them as a person's words (src/task/gate.ts mechanical).
+   */
+  answers?: { login: string; words: string }[];
   /** `ci-fix` in a repo with no CI: the build task of AutoCraft's build and test whose log is the failure (CiFacts.build). */
   buildTask?: number;
   /** `ci-fix` on the repo's red-main PR: the failure is its task, so it never ends "not the PR's". */
