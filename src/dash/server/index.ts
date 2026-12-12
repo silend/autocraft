@@ -885,7 +885,9 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     if (!caller) return reply(401, rpcError(-32001, "a valid AutoCraft agent token is required (Authorization: Bearer <token>); make one on the dashboard's Connect page"), { "www-authenticate": 'Bearer realm="autocraft"' });
     // A restricted Task Runner's credential reaches the Task Runner's claim and status routes only.
     if (isRestricted(caller)) return reply(403, rpcError(-32001, "a restricted Task Runner has no agent access"));
-    if (!caller.canAgent) return reply(403, rpcError(-32001, "this Task Runner has no agent access; tick Agent access for it on the dashboard's Connect page"));
+    if (!caller.canAgent) return reply(403, rpcError(-32001, caller.taskRunner
+      ? "this Task Runner has no agent access; turn on Agent access in its row under Task Runners on the dashboard's Connect page"
+      : "this CLI login has no agent access; turn on Agent access in its row under Agent and CLI access on the dashboard's Connect page"));
     if (!mcpLimitToken.allow(caller.login.toLowerCase())) return reply(429, rpcError(-32000, "too many requests for this login; wait a minute"), { "retry-after": "60" });
     let msg: unknown;
     try {
@@ -900,7 +902,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     const waiting = m.method === "tools/call" ? waitingJson(res) : null;
     let perm: ReturnType<typeof claimPermission> | undefined;
     const answer = async (fresh: boolean, reader?: User) => handleMcp({
-      db, baseUrl: config.baseUrl, credential: caller.kind, token: { id: caller.tokenId, expiresAt: caller.expiresAt }, expensive: () => mcpExpensive.take(caller.login.toLowerCase()),
+      db, baseUrl: config.baseUrl, credential: caller.kind, taskRunner: caller.taskRunner, token: { id: caller.tokenId, expiresAt: caller.expiresAt }, expensive: () => mcpExpensive.take(caller.login.toLowerCase()),
       commandItems: (n) => commandItems.take(caller.login.toLowerCase(), n), canAnswer: caller.canAnswer && (caller.role === "operator" || caller.role === "maintainer"), mayUseWorkspaces: caller.mayUseWorkspaces,
       ...(opts.vectors && { vectors: opts.vectors }),
       user: async (forWrite) => reader && !forWrite ? reader : await userForLogin(db, box, provider, caller.login, caller.role, forWrite),
